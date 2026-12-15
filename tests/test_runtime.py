@@ -131,5 +131,7 @@ class RuntimeTests(Life):
         self.p.receipt("computer_use", {"action":"capture"}, "image", "s")
         self.choose()
         self.assertIsNone(self.p.transform("I checked the display.", "s"))
+        self.assertIsNone(self.p.transform("Safari 已開啟，目前正在無聲播放影片。", "s"))
         self.assertIn("receipt", self.p.transform("I opened Safari.", "s"))
+        self.assertIn("receipt", self.p.transform("我已經打開了 Safari。", "s"))
         self.assertTrue(self.p.verify("I'll open Safari.", "s"))

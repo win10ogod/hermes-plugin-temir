@@ -31,6 +31,11 @@ _CLAIM = re.compile(r"(?:已經?|成功|剛才|剛剛).{0,10}(?:完成|執行|�
                     r"\b(?:I(?:['’]ve| have)? (?:just |already )?(?:ran|checked|executed|opened|created|wrote|saved|sent|edited|updated|downloaded)|"
                     r"done|completed|successfully (?:opened|ran|created)|tests? passed)\b", re.I)
 _NEGATED = re.compile(r"沒|未|不曾|不能|如果|若|準備|之前|上次|(?:did|could|have|was|is)(?:n['’]t| not)|\b(?:not|never|unable|cannot|if)\b", re.I)
+_SELF_MODIFYING = re.compile(
+    r"我.{0,8}(?:打開|開啟|執行|下載|修改|建立|寫入|跑完)"
+    r"|\bI(?:['’]ve| have)?\s+(?:just\s+|already\s+)?(?:opened|executed|ran|created|wrote|saved|sent|edited|updated|downloaded)\b",
+    re.I,
+)
 _REPEAT = re.compile(r"重述|重複|重貼|逐字|照抄|原文|引用|再說|再一次|\b(?:repeat|again|quote|verbatim|resend)\b", re.I)
 
 
@@ -169,7 +174,7 @@ class Turn:
         claims = any(_CLAIM.search(s) and not _NEGATED.search(s)
                      for s in re.split("[，,。！？!?\n]+", reply))
         if claims and (denied or self.decision_id and concrete(self.prep.decision["data"]["chosen_action"], self.tools)):
-            modifying = re.search(r"打開|開啟|執行|下載|修改|建立|寫入|跑完|\b(?:opened|executed|ran|created|wrote|saved|sent|edited|updated|downloaded)\b", reply, re.I)
+            modifying = bool(_SELF_MODIFYING.search(reply))
             successes = {r["tool"] for r in operations if r["status"] in ("ok", "success", "completed")
                          and (r["acting"] or not modifying)}
             if not successes or any(r["tool"] not in successes for r in denied):
