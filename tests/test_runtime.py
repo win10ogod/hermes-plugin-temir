@@ -115,6 +115,17 @@ class RuntimeTests(Life):
         self.assertIn("incomplete", self.p.transform("All set", "s"))
         self.assertFalse(self.log.latest("rd/decision"))
 
+    def test_incomplete_preparation_continuation_resumes_without_abandonment(self):
+        self.begin()
+        self.choose(plan(exclude=True))
+        replacement = self.p.transform("All set", "s")
+        self.assertIn("follow-up is queued", replacement)
+        self.p.end("s", "a", replacement)
+        msg = self.ctx.messages[0][0]
+        self.assertIsNone(self.p.begin(session_id="s", turn_id="retry", user_message=msg))
+        self.assertFalse(self.log.latest("rd/abandoned"))
+        self.assertEqual(self.p.turn("s").prep.phase, "review")
+
     def test_looking_does_not_claim_a_write_or_suppress_promise(self):
         self.begin()
         self.p.receipt("computer_use", {"action":"capture"}, "image", "s")

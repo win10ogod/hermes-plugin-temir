@@ -45,8 +45,8 @@ def register(ctx):
         "pre_llm_call": "begin", "post_llm_call": "end", "pre_tool_call": "guard",
         "post_tool_call": "receipt", "pre_verify": "verify", "transform_llm_output": "transform",
         "post_gateway_admission": "admission", "subagent_start": "worker_start",
-        "subagent_stop": "worker_stop", "on_session_end": "close", "on_session_reset": "close",
-        "agent_loop_stopped": "close",
+        "subagent_stop": "worker_stop", "on_session_finalize": "close", "on_session_reset": "close",
+        "on_session_delete": "close", "agent_loop_stopped": "close",
     }
     for hook, method in hooks.items():
         ctx.register_hook(hook, callback(method), hold_stream=hook == "transform_llm_output")

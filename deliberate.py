@@ -37,7 +37,8 @@ READ_ONLY = {
 }
 INSPECTIONS = {"screenshot", "observe", "look", "inspect", "snapshot", "cursor_position",
                "get_cursor_position", "get_screen_size", "get_displays", "read_screen",
-               "list_windows", "list_apps", "status", "capture", "zoom"}
+               "list_windows", "list_apps", "status", "capture", "zoom",
+               "desktop", "windows", "apps", "state"}
 
 
 def looking(name, args=None):
@@ -78,10 +79,18 @@ def validate_base(a, inputs):
 
 
 def validate_experiences(a, inputs):
+    by_event_id = {
+        e["id"]: k for k, e in inputs["shown"].items()
+        if isinstance(e, dict) and isinstance(e.get("id"), str) and e["id"]
+    }
+    expected = ", ".join(inputs["shown"].keys()) or "none"
     seen = set()
     for exp in field(a, "experiences", list):
-        label = field(exp, "id")
-        require(label in inputs["shown"] and label not in seen, "Unknown or repeated E ID")
+        raw_label = field(exp, "id")
+        label = by_event_id.get(raw_label, raw_label)
+        require(label in inputs["shown"] and label not in seen,
+                f"Unknown or repeated E ID (use: {expected})")
+        exp["id"] = label
         seen.add(label)
         field(exp, "sameSituation", bool)
         for key in ("sameAction", "sameExcluded"):
@@ -92,7 +101,7 @@ def validate_experiences(a, inputs):
                     and len(set(indices)) == len(indices), f"Invalid {key} candidate numbers")
             if key == "sameExcluded" and not inputs["shown"][label]["excluded"]:
                 require(not indices, "No such previous exclusion")
-    require(seen == inputs["shown"].keys(), "Judge every E ID exactly once")
+    require(seen == inputs["shown"].keys(), f"Judge every E ID exactly once ({expected})")
 
 
 def validate_full(a, inputs):

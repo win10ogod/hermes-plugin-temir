@@ -56,8 +56,11 @@ class DeliberationTests(Life):
         for name in ("emacs_observe", "read_file", "recall", "browse", "web_search", "desktop_inspect"):
             self.assertIsNone(self.p.guard(name, {}, "s"))
         for name in ("computer", "kiseki_desktop", "screen"):
-            self.assertTrue(looking(name, {"action":"screenshot"}))
-            self.assertFalse(looking(name, {"action":"click"}))
+            for read_action in ("screenshot", "desktop", "windows", "apps", "state"):
+                self.assertTrue(looking(name, {"action": read_action}))
+            self.assertFalse(looking(name, {"action": "click"}))
+            self.assertFalse(looking(name, {"action": "focus"}))
+            self.assertFalse(looking(name, {"action": "launch"}))
         self.assertFalse(looking("computer", {"action":"inspect","actions":[{"action":"click"}]}))
         self.assertEqual(self.p.guard("write_file", {}, "s")["action"], "block")
         self.choose()
@@ -66,3 +69,24 @@ class DeliberationTests(Life):
         self.assertTrue(self.p.guard("terminal", {}, "s", "old"))
         self.begin(tid="b")
         self.assertTrue(self.p.guard("terminal", {}, "s"))
+
+    def test_experiences_accept_canonical_event_id_as_alias_for_e_label(self):
+        self.begin("Open Safari to read notes")
+        self.choose(plan("Open Safari to read notes", exclude=True))
+        self.choose(dict(judgments=[dict(candidate=2, decision="keep", why="stay safe", refs=["X1"])]))
+        self.ctx.answers.append(outcome())
+        t2 = self.begin("Open Safari to read notes again", tid="b")
+        e1_event_id = t2.prep.inputs["shown"]["E1"]["id"]
+        a = plan("Open Safari to read notes again", exclude=True)
+        a["experiences"] = [dict(id=e1_event_id, sameSituation=True, sameAction=[1], sameExcluded=[2])]
+        review = self.choose(a)
+        self.assertEqual(review["phase"], "review")
+        self.assertEqual(t2.prep.plan["experiences"][0]["id"], "E1")
+        # Duplicate via mixing E1 and its hex id must still be rejected
+        t3 = self.begin("Open Safari to read notes once more", tid="c")
+        a2 = plan("Open Safari to read notes once more", exclude=True)
+        a2["experiences"] = [
+            dict(id="E1", sameSituation=True, sameAction=[1], sameExcluded=[2]),
+            dict(id=t3.prep.inputs["shown"]["E1"]["id"], sameSituation=True, sameAction=[1], sameExcluded=[2]),
+        ]
+        self.assertIn("retry", self.choose(a2))

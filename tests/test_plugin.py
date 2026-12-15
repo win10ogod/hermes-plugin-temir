@@ -20,6 +20,9 @@ class PluginTests(Life):
         self.assertIn("watchdog", ctx.idle)
         self.assertIn("llm_request", ctx.middleware)
         self.assertIn("pre_verify", ctx.hooks)
+        self.assertNotIn("on_session_end", ctx.hooks)
+        for hook in ("on_session_finalize", "on_session_reset", "on_session_delete", "agent_loop_stopped"):
+            self.assertIn(hook, ctx.hooks)
         self.assertNotIn("persona", ctx.system)
         self.assertNotIn("Memory"+"Provider", (ROOT/"__init__.py").read_text())
         self.assertIn("on", ctx.slash("proactive on"))

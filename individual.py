@@ -114,10 +114,6 @@ class Individual:
         previous = self.turn(sid)
         if previous and turn_id and previous.turn_id == turn_id:
             return
-        if previous and not previous.decision_id:
-            self.log.append("rd/abandoned", dict(phase=previous.prep.phase), sid, [previous.prep.trigger["id"]])
-        key = kw.get("session_key") or session_key()
-        surface = self.ctx.session_surface() or platform or "cli"
         if cue.startswith("[Temir continuation "):
             ticket = self.continuations.pop(sid, None)
             if not ticket or ticket[0] != cue or self.turns.get(sid) is not ticket[1]:
@@ -126,6 +122,10 @@ class Individual:
             t.turn_id, t.ended = turn_id, False
             self.router.busy.add(sid)
             return
+        if previous and not previous.decision_id:
+            self.log.append("rd/abandoned", dict(phase=previous.prep.phase), sid, [previous.prep.trigger["id"]])
+        key = kw.get("session_key") or session_key()
+        surface = self.ctx.session_surface() or platform or "cli"
         cause = None
         if cue.startswith("[Temir internal "):
             ticket = self.router.tickets.pop(cue, None)
