@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-plugin-temir"
+version = "1.0.0"
+description = "Temir PC Theory and Super-Agent for Hermes"
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.11,<3.15"
+dependencies = []
+
+[project.entry-points."hermes_agent.plugins"]
+temir = "hermes_plugin_temir"
+
+[tool.setuptools]
+packages = ["hermes_plugin_temir"]
+package-dir = {hermes_plugin_temir = "."}
+
+[tool.setuptools.package-data]
+hermes_plugin_temir = ["plugin.yaml", "skills/*/SKILL.md"]

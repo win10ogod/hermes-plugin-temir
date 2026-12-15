@@ -1,0 +1,252 @@
+"""One preparation per stimulus. Invalid answers never open the action gate."""
+from __future__ import annotations
+
+from copy import deepcopy
+from threading import RLock
+
+from .judgments import active_matters, field, procedures, require, strings, versions
+from .ledger import clean, encode, inline, similarity, terms
+from .outcome_jitrl import History, adjust, nearby, neighbors, params
+
+CONTRACT = """Call deliberate with all six fields. situation and drive are nonempty text.
+activated is an array of current matter or goal IDs. people is an array of {who, relevant:[facts]}.
+candidates contains 2–4 distinct {action, prediction, confidence, excluded, reason}.
+Use integer confidence percentages totaling 100. excluded is boolean. Give a first-person
+reason for each subtraction and an empty string otherwise. Retain at least one option.
+A compiled option includes skill and skill_input (object). experiences is required even when [].
+For each shown E ID give exactly one {id, sameSituation:boolean, sameAction:[1-based candidate
+numbers], sameExcluded:[1-based numbers matching past exclusions]}. Arrays may be empty.
+sameExcluded is mandatory for any experience with past exclusions.
+When asked for partial answers, supply just the requested field."""
+REVIEW = """Only judgments. For every listed candidate give one {candidate:1-based number,
+decision:'keep' or 'lift', why:nonempty explanation, refs:['X1',...]}. Cite at least one
+X ID listed for that candidate. keep maintains subtraction. lift restores the option."""
+DONE = ("Preparation is complete. You decide how to proceed. If acting or checking, call the "
+        "tools now, verify the result, then reply. A verbal promise alone does not execute it. "
+        "若決定動手操作或查證，現在直接呼叫工具完成並確認結果，再回應對方。")
+
+READ_ONLY = {
+    "deliberate", "recall", "browse", "get_goal", "read_file", "file_read", "list_files",
+    "list_directory", "search_files", "grep", "glob", "read", "ls", "emacs_observe",
+    "emacs_symbol", "web_search", "web_extract", "browser_snapshot", "browser_vision",
+    "browser_screenshot", "vision_analyze", "screenshot", "screen_capture", "look",
+    "screen_inspect", "inspect_screen", "desktop_inspect", "inspect_desktop",
+    "computer_use_status", "get_cursor_position", "get_screen_size", "get_displays",
+    "skills_list", "skill_view", "tool_search", "tool_describe", "session_search", "skill_bank",
+    "read_terminal", "read_window_below", "screen_observe", "desktop_observe", "desktop_screenshot",
+}
+INSPECTIONS = {"screenshot", "observe", "look", "inspect", "snapshot", "cursor_position",
+               "get_cursor_position", "get_screen_size", "get_displays", "read_screen",
+               "list_windows", "list_apps", "status", "capture", "zoom"}
+
+
+def looking(name, args=None):
+    args = args or {}
+    if name in READ_ONLY:
+        return True
+    action = args.get("action", args.get("op", args.get("operation")))
+    if name in {"computer", "computer_use", "desktop", "screen", "kiseki_desktop"}:
+        return (isinstance(action, str) and action.lower() in INSPECTIONS
+                and not any(k in args for k in ("actions", "steps", "commands", "script")))
+    if name in {"file", "filesystem", "emacs_org"}:
+        return action in ("read", "list", "stat", "search", "get_entry", "agenda_summary")
+    return name == "temir_worker" and action == "status"
+
+
+def validate_base(a, inputs):
+    field(a, "situation")
+    field(a, "drive")
+    for person in field(a, "people", list):
+        field(person, "who")
+        strings(person, "relevant")
+    require(set(strings(a, "activated")) <= set(inputs["active"]), "Unknown activated ID")
+    choices = field(a, "candidates", list)
+    require(2 <= len(choices) <= 4, "Give 2 to 4 candidates")
+    actions = set()
+    for c in choices:
+        actions.add(field(c, "action").casefold().strip())
+        field(c, "prediction")
+        require(0 <= field(c, "confidence", int) <= 100, "Invalid confidence")
+        excluded = field(c, "excluded", bool)
+        reason = field(c, "reason", blank=True)
+        require(bool(reason.strip()) == excluded, "Give a reason exactly when excluded")
+        if c.get("skill") or "skill_input" in c:
+            require(field(c, "skill") in inputs["skills"], "Choose an adopted skill")
+            field(c, "skill_input", dict)
+    require(len(actions) == len(choices), "Candidate actions must differ")
+    require(sum(c["confidence"] for c in choices) == 100, "Confidence must total 100")
+
+
+def validate_experiences(a, inputs):
+    seen = set()
+    for exp in field(a, "experiences", list):
+        label = field(exp, "id")
+        require(label in inputs["shown"] and label not in seen, "Unknown or repeated E ID")
+        seen.add(label)
+        field(exp, "sameSituation", bool)
+        for key in ("sameAction", "sameExcluded"):
+            if key == "sameExcluded" and not inputs["shown"][label]["excluded"] and key not in exp:
+                continue
+            indices = field(exp, key, list)
+            require(all(type(i) is int and 1 <= i <= len(a["candidates"]) for i in indices)
+                    and len(set(indices)) == len(indices), f"Invalid {key} candidate numbers")
+            if key == "sameExcluded" and not inputs["shown"][label]["excluded"]:
+                require(not indices, "No such previous exclusion")
+    require(seen == inputs["shown"].keys(), "Judge every E ID exactly once")
+
+
+def validate_full(a, inputs):
+    validate_base(a, inputs)
+    validate_experiences(a, inputs)
+    require(not all(c["excluded"] for c in a["candidates"]), "All excluded. Reconsider the full set")
+
+
+def validate_review(a, inputs):
+    seen = set()
+    for j in field(a, "judgments", list):
+        number = str(field(j, "candidate", int))
+        require(number in inputs["required"] and number not in seen, "Unknown or duplicate candidate")
+        seen.add(number)
+        require(field(j, "decision") in ("keep", "lift"), "Choose keep or lift")
+        field(j, "why")
+        refs = strings(j, "refs")
+        require(refs and set(refs) <= set(inputs["required"][number]), "Cite this candidate's X evidence")
+    require(seen == inputs["required"].keys(), "One judgment per listed candidate is required")
+
+
+class Deliberation:
+    def __init__(self, log, trigger, emit, stimulus="speech", recalled=()):
+        self.log, self.trigger, self.emit = log, trigger, emit
+        self.session, self.stimulus = trigger["session"], stimulus
+        self.lock = RLock()
+        self.phase, self.decision, self.partial = "deliberate", None, None
+        self.review = {}
+        with log.transaction():
+            self.through = log.latest()["seq"]
+            self.memory = History(log).at(self.through)
+            self.params = params(log)
+            procs = procedures(log)
+            self.procs = {k: procs[k] for k in ("deliberate", "subtract")}
+            cue = trigger["data"]["text"]
+            hits = {e["id"] for e in recalled}
+            ranked = neighbors(cue, self.memory, hits)
+            shown = {f"E{i}": e for i, (_, _, e) in enumerate(ranked[:5], 1)}
+            active = active_matters(log)
+            for kind in ("goal/change", "goal/work"):
+                for gid, e in log.current(kind, "goal_id").items():
+                    if e["data"]["status"] in ("active", "paused"):
+                        active[gid] = e["data"]
+            self.inputs = dict(cue=cue, stimulus=stimulus, shown=shown, active=active,
+                               recalled=[inline(e) for e in recalled], skills=skill_menu(log),
+                               self_model=log.data("self/model"), narrative=log.data("self/narrative"))
+
+    def notice(self):
+        return ("Temir preparation (internal). Looking is allowed before deliberate. Complete "
+                "deliberate before acting or answering.\n" +
+                "\n".join(p["text"] for p in self.procs.values()) + "\n" + CONTRACT + "\n" +
+                encode({k: self.inputs[k] for k in ("shown", "active", "skills")}))
+
+    def guard(self, name, args):
+        if self.phase != "done" and not looking(name, args):
+            return {"action": "block", "message": f"No execution. Complete deliberate ({self.phase}) first."}
+
+    def answer(self, args):
+        with self.lock:
+            if self.phase == "done":
+                return self.done()
+            a = clean(deepcopy(args))
+            if self.phase == "review":
+                try:
+                    validate_review(a, self.review)
+                except ValueError as exc:
+                    return dict(phase="review", retry=str(exc), contract=REVIEW, **self.review)
+                self.record("subtract", self.review, REVIEW, a)
+                for j in a["judgments"]:
+                    c = self.plan["candidates"][j["candidate"]-1]
+                    c["judgment"] = j
+                    c["excluded"] = j["decision"] == "keep"
+                return self.finish()
+            if self.phase == "experiences" and "candidates" not in a:
+                a = dict(self.partial, experiences=a.get("experiences"))
+            try:
+                validate_base(a, self.inputs)
+            except ValueError as exc:
+                return dict(phase=self.phase, retry=str(exc), contract=CONTRACT)
+            try:
+                validate_experiences(a, self.inputs)
+            except ValueError as exc:
+                self.phase, self.partial = "experiences", a
+                return dict(phase=self.phase, retry=str(exc), shown=self.inputs["shown"],
+                            message="Call deliberate again with experiences only.")
+            if all(c["excluded"] for c in a["candidates"]):
+                self.phase = "excluded"
+                return dict(phase=self.phase, retry="All excluded. Reconsider all six fields. Retain at least one.")
+            self.plan = {k: a[k] for k in ("situation", "drive", "activated", "people", "candidates", "experiences")}
+            self.record("deliberate", self.inputs, CONTRACT, self.plan)
+            self.prepare()
+            if self.review["required"]:
+                self.phase = "review"
+                return dict(phase=self.phase, contract=REVIEW, **self.review)
+            return self.finish()
+
+    def record(self, purpose, inputs, contract, answer):
+        self.log.append("memory/aux", dict(purpose=purpose, input=inputs, contract=contract,
+                        output=answer, procedures=versions(self.procs), probe=False, problem=""),
+                        self.session, [self.trigger["id"]])
+
+    def prepare(self):
+        plan, shown = self.plan, self.inputs["shown"]
+        judgment = {shown[j["id"]]["id"]: j for j in plan["experiences"]}
+        self.judged = [k for k, j in judgment.items() if j["sameSituation"]]
+        self.shown = list(judgment)
+        self.near = nearby(neighbors(plan["situation"], self.memory, self.judged), self.params)
+        related = {e["id"]: e for e in [*shown.values(), *self.near]}
+        required, refs, labels = {}, {}, {}
+        for i, c in enumerate(plan["candidates"], 1):
+            c["same_as"] = [k for k, j in judgment.items() if i in j["sameAction"]]
+            if not c["excluded"]:
+                continue
+            evidence = []
+            for eid, e in related.items():
+                if eid in judgment:
+                    match = eid in c["same_as"] or i in judgment[eid].get("sameExcluded", [])
+                else:
+                    match = any(similarity(terms(c["action"]), terms(action)) >= self.params["action_threshold"]
+                                for action in [e["action"], *e["excluded"]])
+                if match:
+                    evidence.append(e)
+            # Even at birth, review against the current stimulus without inventing experience.
+            for e in evidence[:4] or [inline(self.trigger)]:
+                x = labels.setdefault(e["id"], "X" + str(len(labels)+1))
+                refs[x] = e
+                required.setdefault(str(i), []).append(x)
+        self.review = dict(required=required, evidence=refs, situation=plan["situation"],
+                           candidates=deepcopy(plan["candidates"]))
+
+    def finish(self):
+        scored, chosen = adjust(self.plan["candidates"], self.near, self.shown, self.params)
+        selected = scored[chosen]
+        data = dict(self.plan, candidates=scored, chosen=chosen, through=self.through, shown=self.shown,
+                    judged=self.judged, params=self.params, procedures=versions(self.procs),
+                    evidence=self.review["evidence"], trigger=self.trigger["id"], stimulus=self.stimulus,
+                    chosen_action=selected["action"], chosen_skill=selected.get("skill"),
+                    skill_version=self.inputs["skills"].get(selected.get("skill"), {}).get("version"),
+                    chosen_skill_input=selected.get("skill_input", {}))
+        causes = [self.trigger["id"], *self.shown, *(e["id"] for e in self.near)]
+        self.decision = self.log.append("rd/decision", data, self.session, causes)
+        self.phase = "done"
+        data = self.decision["data"]
+        self.emit("deliberation_completed", dict(decision_id=self.decision["id"], session_id=self.session,
+                  stimulus=self.trigger["data"]["text"], chosen_action=data["chosen_action"], chosen_skill=data["chosen_skill"],
+                  chosen_skill_input=data["chosen_skill_input"], excluded_count=sum(c["excluded"] for c in scored)))
+        return self.done()
+
+    def done(self):
+        d = self.decision["data"]
+        return dict(phase="done", decision_id=self.decision["id"], chosen=d["candidates"][d["chosen"]],
+                    adjustments=[c["adjustment"] for c in d["candidates"]], message=DONE)
+
+
+def skill_menu(log):
+    return {k: {field: e["data"].get(field) for field in ("version", "description", "when_to_use", "input_schema")}
+            for k, e in log.current("skill/adopted", "skill_name").items()}
