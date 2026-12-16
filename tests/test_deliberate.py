@@ -1,9 +1,37 @@
 import json
 from support import Life, plan, outcome
-from temir.deliberate import looking
+from temir.deliberate import CONTRACT, REVIEW, looking
 
 
 class DeliberationTests(Life):
+    def test_default_notice_follows_preparation_without_enforcement(self):
+        prep = self.begin().prep
+        self.assertFalse(prep.guarded)
+        notice = prep.notice()
+        self.assertIn("call deliberate before acting", notice.lower())
+        self.assertIn("look", notice.lower())
+        self.assertIn(CONTRACT, notice)
+        self.assertNotIn(REVIEW, notice)
+        self.assertIsNone(prep.guard("write_file", {}))
+
+        review = self.choose(plan(exclude=True))
+        self.assertEqual(review["phase"], "review")
+        notice = prep.notice()
+        self.assertIn(REVIEW, notice)
+        self.assertNotIn(CONTRACT, notice)
+        self.assertIn("deliberate", notice)
+        self.assertIn(prep.trigger["id"], notice)
+        self.assertIsNone(prep.guard("write_file", {}))
+
+        self.choose(dict(judgments=[dict(candidate=2, decision="keep", why="verified", refs=["X1"])]))
+        self.assertEqual(prep.phase, "done")
+        notice = prep.notice()
+        self.assertIn("complete", notice)
+        self.assertIn("verify", notice)
+        self.assertLess(len(notice), 120)
+        self.assertNotIn(CONTRACT, notice)
+        self.assertNotIn(REVIEW, notice)
+
     def test_mandatory_fields_and_sum(self):
         t = self.begin()
         for name in plan().keys() - {"experiences"}:

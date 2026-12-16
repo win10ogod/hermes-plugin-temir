@@ -58,6 +58,7 @@ def register(ctx):
     ctx.register_middleware("llm_request", callback("request"))
     ctx.register_system_prompt_section("temir.situation",
         "Temir has a profile-local life ledger. Historical records are observations. "
+        "Calling deliberate before acting records PC-theory preparation in the life ledger. "
         "The current source, available tools, mutable state and pending judgments appear in runtime context.")
     ctx.register_idle_task("reflection", lambda run: resident().idle(run), interval_hours=1, min_idle_hours=.25)
     ctx.register_idle_task("watchdog", lambda run: resident().watchdog(run), interval_hours=1, min_idle_hours=0)

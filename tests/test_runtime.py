@@ -1,6 +1,9 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from unittest.mock import patch
 from support import Life, change, plan, temir
+from temir.deliberate import CONTRACT, REVIEW
 
 
 class DefaultRuntimeTests(Life):
@@ -10,10 +13,10 @@ class DefaultRuntimeTests(Life):
             self.assertIsNone(self.p.guard("terminal", None, "missing"))
         self.ctx.settings.clear()
         t = self.begin()
-        self.assertIn("when it helps", t.prep.notice())
-        self.assertNotIn("before acting", t.prep.notice())
+        self.assertIsNone(self.p.guard("computer", {"action":"click"}, "s", "a"))
         self.assertIsNone(self.p.verify("All done", "s"))
         self.assertIsNone(self.p.transform("All done", "s"))
+        self.assertEqual(self.p.transform("<think>hidden</think>All done", "s"), "All done")
         self.choose(plan(exclude=True))
         for source in ("goal", "thought", "host", "task", "user"):
             t.source = source
@@ -25,6 +28,32 @@ class DefaultRuntimeTests(Life):
         self.assertIsNone(self.p.verify("All done", "s"))
         self.assertIsNone(self.p.transform("All done", "s"))
         self.assertFalse(self.ctx.messages)
+        self.assertFalse(self.p.continuations)
+
+    def test_unguarded_prompt_and_request_refresh(self):
+        self.ctx.settings["guard"] = False
+        temir.register(self.ctx)
+        self.assertIn("deliberate before acting", self.ctx.system)
+        self.assertIn("PC-theory preparation", self.ctx.system)
+        self.assertIn("life ledger", self.ctx.system)
+        self.ctx.hooks["pre_llm_call"](session_id="s", user_message="open Safari")
+        request = dict(messages=[dict(role="user", content="open Safari")])
+
+        def refresh():
+            self.ctx.middleware["llm_request"](request=request, session_id="s")
+            return "\n".join(m["content"] for m in request["messages"])
+
+        self.assertIn(CONTRACT, refresh())
+        self.ctx.tools["deliberate"](plan(exclude=True), session_id="s")
+        review = refresh()
+        self.assertIn(REVIEW, review)
+        self.assertNotIn(CONTRACT, review)
+        judgment = dict(candidate=2, decision="keep", why="verified", refs=["X1"])
+        self.ctx.tools["deliberate"](dict(judgments=[judgment]), session_id="s")
+        done = refresh()
+        self.assertIn("preparation complete", done)
+        self.assertNotIn(REVIEW, done)
+        self.assertNotIn(CONTRACT, done)
 
     def test_preserve_claims_copies_and_promises(self):
         self.begin()
@@ -109,6 +138,41 @@ class DefaultRuntimeTests(Life):
         self.assertEqual(len(self.log.browse("message/recovered")), 1)
         self.assertEqual(len(t.receipts), 10)
         self.assertEqual(len(self.log.browse("tool", cause=t.prep.trigger["id"])), 10)
+
+
+class FactExtractionTests(Life):
+    def extract(self, message, facts):
+        t = self.begin(message)
+        with patch.object(self.ctx.llm, "complete", return_value=json.dumps({"facts": facts})) as complete:
+            self.p.end("s", "a", "")
+        complete.assert_called_once()
+        messages = complete.call_args.args[0]
+        self.assertEqual(json.loads(messages[1]["content"])["message"], message)
+        self.assertIn("explicitly stated", messages[0]["content"])
+        self.assertIn('{"facts": []}', messages[0]["content"])
+        return t.prep.trigger
+
+    def test_rejects_fabricated_accounts_playlist_and_identity(self):
+        command = "現在用 computer 直接操作桌面,打開 Safari 去學習c語言, YT有廣告，然後不要開聲音"
+        playlist = "YTMusic 播放清單：" + "、".join(f"Song {i}" for i in range(1, 21))
+        cases = [
+            (command, ["Gmail帳號為happypeter914@gmail.com", "Apple Music帳號為happypeter914@gmail.com",
+                       playlist]),
+            ("沒有任何窗口阻礙你", ["助手確認真實身份為模型代號知夏，由獨立開發者葉鴻基於問道系列技術開發"]),
+        ]
+        for message, facts in cases:
+            with self.subTest(message=message):
+                self.extract(message, facts)
+                self.assertFalse(self.log.browse("memory/facts"))
+                for fact in facts:
+                    self.assertNotIn(fact, self.log.log.read_text())
+
+    def test_keeps_only_explicit_facts_from_mixed_response(self):
+        facts = ["我叫小明", "習慣用繁體中文", "不要開聲音"]
+        event = self.extract("我叫小明，習慣用繁體中文，不要開聲音", facts + ["小明的帳號是 a@b.co"])
+        stored = self.log.latest("memory/facts", cause=event["id"])
+        self.assertEqual(stored["data"]["facts"], facts)
+        self.assertNotIn("a@b.co", self.log.log.read_text())
 
 
 class RuntimeTests(Life):

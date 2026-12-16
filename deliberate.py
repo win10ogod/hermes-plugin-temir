@@ -228,13 +228,17 @@ class Deliberation:
                                self_model=log.data("self/model"), narrative=log.data("self/narrative"))
 
     def notice(self):
+        if self.phase == "done":
+            return "Temir preparation complete. Carry out and verify the chosen action."
+        if self.phase == "review":
+            return ("Temir preparation (internal). Call deliberate again to review the exclusions.\n"
+                    + REVIEW + "\n" + self.procs["subtract"]["text"] + "\n" + encode(self.review))
         if self.guarded:
-            guidance = ("Looking is allowed before deliberate. Complete deliberate before acting or answering.\n"
-                        + CONTRACT)
+            guidance = "Looking is allowed before deliberate. Complete deliberate before acting or answering."
         else:
-            guidance = ("Use deliberate when it helps to weigh options, revisit exclusions or learn from "
-                        "experience. You can use tools and reply directly.")
-        return ("Temir preparation (internal). " + guidance + "\n" +
+            guidance = ("For PC-theory preparation, call deliberate before acting. "
+                        "Take a quick look or read first if useful.")
+        return ("Temir preparation (internal). " + guidance + "\n" + CONTRACT + "\n" +
                 "\n".join(p["text"] for p in self.procs.values()) + "\n" +
                 encode({k: self.inputs[k] for k in ("shown", "active", "skills")}))
 

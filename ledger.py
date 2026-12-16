@@ -75,6 +75,44 @@ def similarity(a, b):
     return len(a & b) / len(a | b) if a and b else 0.
 
 
+_FACT_REFERENCE = re.compile(
+    r"""(?:https?://|www\.)[^\s<>"，。！？；、（）「」]+"""
+    r"|(?<![\w.!%+-])[\w.!%+-]+@[\w.-]+\.[\w-]+"
+    r"|@[\w.-]+"
+    r"|(?<![a-z0-9.-])(?:[a-z0-9-]+\.)+[a-z]{2,}")
+_DISTINCTIVE = re.compile(r"[a-z0-9]{4,}")
+
+
+def _fact_references(text):
+    # Compare whole addresses, links, handles and domains, never a shared prefix.
+    return {ref.rstrip(".,;:!?") for ref in _FACT_REFERENCE.findall(text.casefold())}
+
+
+def grounded_facts(source_text, items):
+    """Keep only non-secret statements with lexical support in the source message."""
+    if not items:
+        return []
+    references = _fact_references(source_text)
+    distinctive = set(_DISTINCTIVE.findall(source_text.casefold()))
+    source_words = terms(source_text)
+    limit = max(120, len(source_text) * 2 + 40)
+    safe = []
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        fact = item.strip()
+        if not fact or len(fact) > limit or _FIELD.search(fact) or MASK in fact or clean(fact) != fact:
+            continue
+        if _fact_references(fact) - references:
+            continue
+        if len(set(_DISTINCTIVE.findall(fact.casefold())) - distinctive) >= 2:
+            continue
+        if source_text and not any(w.isascii() or len(w) >= 2 for w in terms(fact) & source_words):
+            continue
+        safe.append(fact)
+    return safe
+
+
 def persona_file(path):
     """Hermes supplies full safe YAML. Offline, support a flat mapping and block scalars."""
     path = Path(path).expanduser()
@@ -118,7 +156,7 @@ def persona_file(path):
                 raise ValueError("Invalid YAML persona") from exc
     if not isinstance(obj, dict):
         raise ValueError("Persona must be a mapping")
-    if any(not isinstance(obj.get(key, ""), str) for key in ("model", "narrative", "background")):
+    if any(not isinstance(obj.get(key, ""), str) for key in ("name", "model", "narrative", "background")):
         raise ValueError("Persona descriptions must be text")
     return clean(obj)
 
@@ -278,12 +316,18 @@ class Ledger:
                 p = persona or {}
                 if isinstance(p, (str, Path)):
                     p = persona_file(p)
-                description = {k: v for k, v in p.items() if k not in ("background", "narrative")}
-                model = p.get("model", "\n".join(f"{k} {v}" for k, v in description.items()))
+                name = p.get("name", "")
+                model = p.get("model", "\n".join(f"{k} {v}" for k, v in p.items()
+                                                 if k not in ("name", "background", "narrative")))
                 narrative = p.get("narrative", p.get("background", ""))
-                if not isinstance(model, str) or not isinstance(narrative, str):
-                    raise ValueError("model and narrative must be text")
-                self.append("self/model", dict(version=1, text=model, source="birth"))
+                if not all(isinstance(v, str) for v in (name, model, narrative)):
+                    raise ValueError("name, model and narrative must be text")
+                data = dict(version=1, text=model, source="birth")
+                if name := name.strip():
+                    data["name"] = name
+                    if name not in model:
+                        data["text"] = f"{name}\n{model}".strip()
+                self.append("self/model", data)
                 self.append("self/narrative", dict(version=1, text=narrative, source="birth"))
             versions = self.current("procedure/version", "name")
             for name, text in seeds.items():
@@ -291,8 +335,7 @@ class Ledger:
                     self.append("procedure/version", dict(name=name, text=text, version=1, source="creator"))
 
     def facts(self, event, items):
-        safe = [s.strip() for s in items if isinstance(s, str) and s.strip()
-                and not _FIELD.search(s) and clean(s) == s and MASK not in s]
+        safe = grounded_facts(event["data"].get("text", ""), items)
         if safe:
             return self.append("memory/facts", {"facts": safe}, event["session"], [event["id"]])
 

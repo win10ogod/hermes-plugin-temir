@@ -10,7 +10,7 @@ import uuid
 
 from .deliberate import Deliberation, looking
 from .judgments import Judgments, active_matters, field, require, strings
-from .ledger import Ledger, clean, encode, inline, text_parts, visible
+from .ledger import Ledger, clean, encode, grounded_facts, inline, text_parts, visible
 from .outcome_jitrl import Outcomes
 from .runtime_guard import Turn, strip_think
 from .self_evolution import Evolution, SEEDS
@@ -122,13 +122,24 @@ class Individual:
 
     def extract(self, event):
         body = {"message": event["data"]["text"][:5000], "source": event["kind"]}
-        if not body["message"]:
+        if not body["message"].strip():
             return
+
+        def validate(answer):
+            # Judgments also logs the answer in memory/aux, even on a failed attempt.
+            raw = answer.copy()
+            answer.clear()
+            answer["facts"] = grounded_facts(body["message"], strings(raw, "facts"))
+
         try:
             result = self.judge.ask("facts", body,
-                "Return facts:[text] containing only durable explicit facts or commitments. "
-                "Exclude secrets and identifiers. Use [] when none.",
-                lambda a: strings(a, "facts"), event["session"], [event["id"]], procs={})
+                "Extract only durable facts or commitments explicitly stated in message. "
+                "Use the speaker's own words in a JSON array of strings under facts. "
+                "Exclude secrets and identifiers. Never invent, infer or guess accounts, emails, "
+                "playlists, apps, hardware, or model or developer identities. Include only details "
+                'literally stated in message. Return {"facts": []} for ordinary commands or requests '
+                "or when there is no explicit durable fact or commitment.",
+                validate, event["session"], [event["id"]], procs={})
         except ValueError:
             return
         if self.log.latest(id=event["id"]):
