@@ -1,3 +1,4 @@
+import json
 from support import Life, plan, outcome
 from temir.deliberate import looking
 
@@ -5,7 +6,7 @@ from temir.deliberate import looking
 class DeliberationTests(Life):
     def test_mandatory_fields_and_sum(self):
         t = self.begin()
-        for name in plan():
+        for name in plan().keys() - {"experiences"}:
             a = plan()
             del a[name]
             self.assertIn("retry", self.choose(a))
@@ -14,9 +15,10 @@ class DeliberationTests(Life):
             a = plan()
             a["candidates"][0][key] = value
             self.assertIn("retry", self.choose(a))
-        self.assertEqual(self.choose({"experiences":[]})["phase"], "done")
+        self.assertEqual(self.choose()["phase"], "done")
 
     def test_all_excluded_review_never_defaults(self):
+        self.ctx.settings["guard"] = True
         t = self.begin()
         a = plan(exclude=True)
         a["candidates"][0].update(excluded=True, reason="unclear")
@@ -51,6 +53,7 @@ class DeliberationTests(Life):
         self.assertEqual(self.log.data("rd/decision")["candidates"][0]["support"], 1)
 
     def test_guard_is_per_session_turn_and_action(self):
+        self.ctx.settings["guard"] = True
         self.begin()
         self.begin(sid="other")
         for name in ("emacs_observe", "read_file", "recall", "browse", "web_search", "desktop_inspect"):
@@ -69,6 +72,91 @@ class DeliberationTests(Life):
         self.assertTrue(self.p.guard("terminal", {}, "s", "old"))
         self.begin(tid="b")
         self.assertTrue(self.p.guard("terminal", {}, "s"))
+
+    def test_encoded_fields_and_hermes_wrappers(self):
+        self.p.birth()
+        active = self.log.append("matter/open", dict(text="remember", forOther=True))["id"]
+        self.p.skill("adopted", dict(skill_name="inspect", version=1))
+        for wrapped in (False, True):
+            with self.subTest(wrapped=wrapped):
+                t = self.begin(sid=str(wrapped))
+                a = plan(exclude=True)
+                a["activated"] = [active]
+                a["people"] = ["user", dict(name="Sam", facts="prefers notes")]
+                a["candidates"][0].update(skill="inspect", skill_input='{"file":"report"}')
+                def encoded(v):
+                    return [json.dumps(v)] if wrapped else json.dumps(v)
+                for key in ("activated", "people", "candidates", "experiences"):
+                    a[key] = encoded(a[key])
+                self.assertEqual(self.choose(a, sid=str(wrapped))["phase"], "review")
+                row = dict(candidate="2", decision="keep", refs="X1", why="observed")
+                reply = dict(a, judgments=encoded([row]), extra="irrelevant")
+                self.assertEqual(self.choose(reply, sid=str(wrapped))["phase"], "done")
+                data = t.prep.decision["data"]
+                self.assertEqual(data["activated"], [active])
+                self.assertEqual(data["chosen_skill_input"], {"file":"report"})
+                self.assertEqual(data["people"], [dict(who="user", relevant=[]),
+                                                 dict(who="Sam", relevant=["prefers notes"])])
+                self.assertEqual(data["candidates"][1]["judgment"], dict(row, candidate=2, refs=["X1"]))
+                self.assertEqual(set(self.log.data("memory/aux")["output"]), {"judgments"})
+
+    def test_people_shapes(self):
+        for tid, (people, relevant) in enumerate([
+                ("user", []), (["user"], []), (dict(name="user"), []),
+                ('{"name":"user","facts":["a"]}', ["a"]),
+                ([dict(who="user", relevant="a")], ["a"]),
+                ([json.dumps(dict(name="user", facts='["a","b"]'))], ["a","b"])]):
+            with self.subTest(people=people):
+                t = self.begin(tid=str(tid))
+                self.assertEqual(self.choose(dict(plan(), people=people))["phase"], "done")
+                self.assertEqual(t.prep.plan["people"], [dict(who="user", relevant=relevant)])
+
+    def test_no_shown_experiences_and_partial_retry(self):
+        for tid, value in enumerate([None, [], "[]", ["[]"], ""]):
+            t = self.begin(tid=str(tid))
+            self.assertEqual(self.choose(dict(plan(), experiences=value))["phase"], "done")
+            self.assertEqual(t.prep.plan["experiences"], [])
+        self.begin(tid="unknown")
+        retry = self.choose(dict(plan(), experiences=[{"id":"E1"}]))
+        self.assertEqual(retry["retry"], "No past experiences were shown; pass experiences: []")
+        self.assertEqual(self.choose(dict(experiences="[]"))["phase"], "done")
+        self.begin(tid="omitted")
+        a = plan()
+        del a["experiences"]
+        self.assertEqual(self.choose(a)["phase"], "done")
+
+    def test_shown_experiences_require_valid_encoded_judgment(self):
+        first = self.begin()
+        self.choose()
+        self.ctx.answers.append(outcome())
+        t = self.begin(tid="b")
+        a = plan()
+        del a["experiences"]
+        self.assertEqual(self.choose(a)["phase"], "experiences")
+        row = dict(id=first.decision_id, sameSituation=True, sameAction="[1]", sameExcluded=["[]"])
+        self.assertIn("retry", self.choose(dict(experiences=[json.dumps([row, dict(row, id="E1")])])))
+        self.assertEqual(self.choose(dict(experiences=[json.dumps([row])]))["phase"], "done")
+        self.assertEqual(t.prep.plan["experiences"], [dict(row, id="E1", sameAction=[1], sameExcluded=[])])
+
+    def test_review_third_candidate_and_strict_evidence(self):
+        t = self.begin()
+        a = plan()
+        a["candidates"].append(dict(action="skip", prediction="missed", confidence=0,
+                                    excluded=True, reason="I want to help"))
+        self.assertEqual(self.choose(a)["required"], {"3":["X1"]})
+        j = dict(candidate="3", decision="lift", refs="X1", why="reconsidered")
+        for invalid in (dict(j, refs="E1"), dict(j, candidate="3.0"), dict(j, candidate=True)):
+            self.assertIn("retry", self.choose(dict(judgments=json.dumps(invalid))))
+        self.assertEqual(self.choose(dict(phase="review", judgments=[json.dumps(j)]))["phase"], "done")
+        self.assertFalse(t.prep.plan["candidates"][2]["excluded"])
+
+    def test_bad_encoded_fields_retry_without_persisting_a_decision(self):
+        t = self.begin()
+        for key, value in (("people", ["[bad"]), ("people", [None]), ("candidates", "[broken"),
+                           ("candidates", ["{}"]), ("activated", '["unknown"]')):
+            self.assertIn("retry", self.choose(dict(plan(), **{key:value})))
+        self.assertIn("retry", self.p.tool("deliberate", None, "s"))
+        self.assertIsNone(t.decision_id)
 
     def test_experiences_accept_canonical_event_id_as_alias_for_e_label(self):
         self.begin("Open Safari to read notes")

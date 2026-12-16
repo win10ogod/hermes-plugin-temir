@@ -37,6 +37,15 @@ _SELF_MODIFYING = re.compile(
     re.I,
 )
 _REPEAT = re.compile(r"重述|重複|重貼|逐字|照抄|原文|引用|再說|再一次|\b(?:repeat|again|quote|verbatim|resend)\b", re.I)
+_THINK = re.compile(r"<think\s*>.*?</think\s*>", re.I | re.S)
+
+
+def strip_think(text):
+    """Only paired think blocks may change an unguarded reply."""
+    if isinstance(text, str):
+        stripped, count = _THINK.subn("", text)
+        if count:
+            return stripped.strip()
 
 
 def compact(text):
@@ -89,8 +98,14 @@ class Turn:
     def context(self, req):
         log = self.prep.log
         if "tools" in req:
-            self.tools = tuple(sorted(t if isinstance(t, str) else
-                                      (t.get("function") or t).get("name", "") for t in req["tools"] or []))
+            names = []
+            for item in req["tools"] or ():
+                if isinstance(item, dict):
+                    item = item.get("function") or item
+                    item = item.get("name") if isinstance(item, dict) else None
+                if isinstance(item, str) and item:
+                    names.append(item)
+            self.tools = tuple(sorted(names))
         with log.transaction():
             core = dict(self_model=log.data("self/model"), narrative=log.data("self/narrative"),
                         opinions=[inline(e) for e in log.current("opinion", "topic").values()][:12],
@@ -115,6 +130,8 @@ class Turn:
 
     def refresh(self, request):
         """Handle both fresh provider kwargs and copies of a previously decorated request."""
+        if not isinstance(request, dict):
+            return None
         key = "messages" if "messages" in request else "input"
         messages = request.get(key)
         if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
@@ -183,7 +200,7 @@ class Turn:
             return None
         meaningful = terms(self.cue) - {"what", "is", "the", "please", "you", "can", "a", "it", "請問", "幫我", "如何", "什麼"}
         for e in self.prep.log.browse("assistant/message", session=self.prep.session, limit=12):
-            past = compact(e["data"]["text"])
+            past = compact(e["data"].get("text") or "")
             if self.cue == e["data"].get("cue"):
                 continue
             if reply == past or (len(reply) >= 90 and reply[-max(64, len(reply)//2):] in past):

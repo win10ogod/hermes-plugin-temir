@@ -11,14 +11,16 @@ HINT = "status | self | opinions | goals | proactive on|off | persona <path> | r
 
 
 def status(person):
+    from .individual import guard_enabled
     log = person.log
     return dict(born=bool(log.latest("self/model")), proactivity=person.router.proactive,
+                guard=guard_enabled(person.ctx),
                 latest_seq=(log.latest() or {}).get("seq", 0),
                 skillcompiler=person.ctx.has_plugin("skillcompiler"), replay=params(log))
 
 
 def slash(person, raw_args=""):
-    command, _, tail = (raw_args.strip() or "status").partition(" ")
+    command, _, tail = ((raw_args or "").strip() or "status").partition(" ")
     tail = tail.strip()
     log = person.log
     if command == "status":

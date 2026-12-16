@@ -3,8 +3,9 @@ from pathlib import Path
 from threading import RLock
 
 from . import commands
-from .individual import Individual, config
+from .individual import Individual, config, guard_enabled
 from .ledger import encode, home_dir
+from .runtime_guard import strip_think
 from .schemas import TOOLS
 from .super_agent import fast_path
 
@@ -35,6 +36,9 @@ def register(ctx):
 
     def callback(method):
         def call(**kwargs):
+            # Hermes fails closed on pre-tool errors. Default hooks need no profile I/O.
+            if method in ("guard", "verify", "transform") and not guard_enabled(ctx):
+                return strip_think(kwargs.get("response_text")) if method == "transform" else None
             return getattr(resident(), method)(**kwargs)
         return call
 

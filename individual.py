@@ -3,15 +3,16 @@ from __future__ import annotations
 
 import logging
 import os
-from threading import RLock, Thread
+from functools import wraps
+from threading import Thread
 import time
 import uuid
 
 from .deliberate import Deliberation, looking
 from .judgments import Judgments, active_matters, field, require, strings
-from .ledger import Ledger, clean, encode, inline, visible
+from .ledger import Ledger, clean, encode, inline, text_parts, visible
 from .outcome_jitrl import Outcomes
-from .runtime_guard import Turn
+from .runtime_guard import Turn, strip_think
 from .self_evolution import Evolution, SEEDS
 from .senses_rhythm import Rhythm
 from .super_agent import Router
@@ -31,12 +32,43 @@ def session_key():
 
 def text_of(value):
     if isinstance(value, list):
-        return "\n".join(p.get("text", "") for p in value if isinstance(p, dict) and p.get("type") in ("text", "input_text"))
+        return text_parts(value)
     return str(value or "")
+
+
+def receipt_text(result):
+    """Keep textual evidence without serializing image, audio or binary payloads."""
+    if isinstance(result, dict) and result.get("_multimodal"):
+        summary = result.get("text_summary")
+        if isinstance(summary, str) and summary.strip():
+            return summary
+        content = result.get("content")
+        return text_of(content) if isinstance(content, (str, list)) else ""
+    if isinstance(result, str):
+        return result
+    if result is None:
+        return ""
+    try:
+        return encode(clean(result))
+    except (TypeError, ValueError, RecursionError):
+        return "[non-JSON tool result]"
 
 
 def config(ctx, key, default=None):
     return getattr(ctx, "get_config", lambda k, d: d)(key, default)
+
+
+def guard_enabled(ctx):
+    return config(ctx, "guard", False) is True
+
+
+def synchronized(method):
+    """Keep turn transitions atomic with respect to receipts, session close and reset."""
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        with self.lock:
+            return method(self, *args, **kwargs)
+    return call
 
 
 class Individual:
@@ -52,7 +84,7 @@ class Individual:
         self.continuations = {}
         self.executor = executor
         self.epoch = 0
-        self.lock = RLock()
+        self.lock = self.router.lock
         self.born = False
 
     def birth(self, persona=None):
@@ -103,10 +135,15 @@ class Individual:
             self.log.facts(event, result["facts"])
 
     def turn(self, sid, tid=""):
-        turn = self.turns.get(sid)
+        turn = self.turns.get(sid or "")
         if turn and not turn.ended and (not tid or not turn.turn_id or turn.turn_id == tid):
             return turn
 
+    def _abandon(self, t):
+        if not t.decision_id and (t.prep.guarded or t.prep.started):
+            self.log.append("rd/abandoned", dict(phase=t.prep.phase), t.prep.session, [t.prep.trigger["id"]])
+
+    @synchronized
     def begin(self, session_id="", turn_id="", user_message="", parent_session_id="", platform="", **kw):
         self.birth()
         sid = session_id or ""
@@ -114,7 +151,7 @@ class Individual:
         previous = self.turn(sid)
         if previous and turn_id and previous.turn_id == turn_id:
             return
-        if cue.startswith("[Temir continuation "):
+        if guard_enabled(self.ctx) and cue.startswith("[Temir continuation "):
             ticket = self.continuations.pop(sid, None)
             if not ticket or ticket[0] != cue or self.turns.get(sid) is not ticket[1]:
                 return {"action": "block", "message": "Expired Temir continuation."}
@@ -122,10 +159,7 @@ class Individual:
             t.turn_id, t.ended = turn_id, False
             self.router.busy.add(sid)
             return
-        if previous and not previous.decision_id:
-            self.log.append("rd/abandoned", dict(phase=previous.prep.phase), sid, [previous.prep.trigger["id"]])
         key = kw.get("session_key") or session_key()
-        surface = self.ctx.session_surface() or platform or "cli"
         cause = None
         if cue.startswith("[Temir internal "):
             ticket = self.router.tickets.pop(cue, None)
@@ -143,6 +177,8 @@ class Individual:
             self.router.routes[sid] = key or None
             cause = self.router.admissions.pop(key, None)
             self.continuations.pop(sid, None)
+        if previous:
+            self._abandon(previous)
         self.rhythm.observe(human=source == "user")
         prior_speech = self.log.latest("user/message", session=sid) if source == "user" else None
         trigger = self.log.append("user/message" if source == "user" else "message/"+source,
@@ -160,22 +196,55 @@ class Individual:
                 before = self.log.latest("rd/decision", cause=prior_speech["id"], session=sid)
                 if before:
                     self.evaluate(before, trigger)
+        self._prepare(trigger, turn_id, source, key, platform, cause)
+
+    def _prepare(self, trigger, turn_id, source, key, platform="", cause=None):
+        sid, cue = trigger["session"], trigger["data"]["text"]
+        surface = self.ctx.session_surface() or platform or "cli"
         recalled = self.log.recall(cue, sid, before=trigger["seq"]) if cue else []
         recalled = [e for e in recalled if e["id"] != trigger["id"]]
         stim = {"user": "speech", "thought": "thought"}.get(source, "event")
-        prep = Deliberation(self.log, trigger, self.ctx.emit, stim, recalled)
-        self.turns[sid] = Turn(prep, turn_id, source, surface, [inline(e) for e in recalled],
+        prep = Deliberation(self.log, trigger, self.ctx.emit, stim, recalled, guard=guard_enabled(self.ctx))
+        self.turns[sid] = Turn(prep, turn_id or "", source, surface, [inline(e) for e in recalled],
                                thread=cause["data"].get("thread", "") if cause else "", key=key,
                                goal_id=cause["data"]["goal_id"] if source == "goal" else "")
+        return self.turns[sid]
 
+    def _ensure_turn(self, sid, tid, **kw):
+        """Called under the lifecycle lock. Missing pre_llm_call is not new human feedback."""
+        current = self.turns.get(sid)
+        if current and not current.ended:
+            if tid and current.turn_id and current.turn_id != tid:
+                return None  # A late callback must never replace the current turn.
+            if tid:
+                current.turn_id = tid
+            return current
+        if current and tid and current.turn_id == tid:
+            return None
+        self.birth()
+        key = kw.get("session_key") or session_key()
+        worker = self.log.current("worker/start", "child").get(sid)
+        if worker and self.log.latest("worker/stop", cause=worker["id"]):
+            worker = None
+        source = "task" if worker or kw.get("parent_session_id") else "user"
+        cue = text_of(kw.get("user_message") or kw.get("user_task"))
+        trigger = self.log.append("message/recovered", dict(text=cue, source=source, turn_id=tid),
+                                  sid, [worker and worker["id"]])
+        return self._prepare(trigger, tid, source, key, kw.get("platform"), worker)
+
+    @synchronized
     def request(self, request, session_id="", turn_id="", **kw):
         t = self.turn(session_id, turn_id)
         if t:
             return t.refresh(request)
 
     def guard(self, tool_name, args=None, session_id="", turn_id="", **kw):
-        if looking(tool_name, args):
+        if not guard_enabled(self.ctx) or looking(tool_name, args):
             return
+        return self._guard(tool_name, args, session_id or "", turn_id, **kw)
+
+    @synchronized
+    def _guard(self, tool_name, args, session_id, turn_id, **kw):
         t = self.turn(session_id, turn_id)
         if not t:
             return {"action": "block", "message": "No active preparation for this turn."}
@@ -192,19 +261,22 @@ class Individual:
             self.receipt(tool_name, args, result["message"], session_id, turn_id, "refused")
         return result
 
+    @synchronized
     def receipt(self, tool_name, args=None, result=None, session_id="", turn_id="", status="ok", **kw):
-        t = self.turn(session_id, turn_id)
+        session_id = session_id or ""
+        t = self._ensure_turn(session_id, turn_id, **kw)
         if not t:
             return
-        if status in ("blocked", "denied", "refused", "cancelled") or (status == "error" and
-                any(k in str(result).lower() for k in ("denied", "refused", "not permitted", "blocked"))):
-            status = "refused"
-            t.denied.add(tool_name)
         if tool_name in ("recall", "browse", "deliberate"):
             return
-        if status in ("success", "ok"):
+        raw = receipt_text(result)
+        status = status or "unknown"
+        if status in ("blocked", "denied", "refused", "cancelled") or (status == "error" and
+                any(k in raw.lower() for k in ("denied", "refused", "not permitted", "blocked"))):
+            status = "refused"
+            t.denied.add(tool_name)
+        if status in ("success", "ok", "completed"):
             t.denied.discard(tool_name)
-        raw = result if isinstance(result, str) else encode(clean(result))
         acting = not looking(tool_name, args) and tool_name not in LOCAL_TOOLS
         data = dict(tool=tool_name, status=status, acting=acting, output=visible(raw[:6000]), call_id=kw.get("tool_call_id"))
         event = self.log.append("tool", data, session_id, [t.prep.trigger["id"], t.decision_id])
@@ -213,6 +285,13 @@ class Individual:
     def tool(self, name, args, session_id="", **kw):
         self.birth()
         sid = session_id or ""
+        if name == "deliberate":
+            with self.lock:
+                t = self._ensure_turn(sid, kw.get("turn_id"), **kw)
+                require(t, "This callback belongs to a different or completed turn")
+                return t.prep.answer(args)
+        args = {} if args is None else args
+        require(isinstance(args, dict), "Tool arguments must be an object")
         t = self.turn(sid, kw.get("turn_id"))
         if name == "recall":
             return [inline(e) for e in self.log.recall(field(args, "query"), sid,
@@ -222,12 +301,8 @@ class Individual:
                 return active_matters(self.log)
             filters = {k: args[k] for k in ("id", "kind", "session", "cause", "before") if k in args}
             return self.log.browse(**filters, limit=max(1, min(30, args.get("limit", 10))))
-        if name == "deliberate":
-            require(t, "No active turn")
-            return t.prep.answer(args)
-        if not looking(name, args):
-            block = self.guard(name, args, sid, kw.get("turn_id", ""))
-            require(not block, (block or {}).get("message"))
+        block = self.guard(name, args, sid, kw.get("turn_id", ""))
+        require(not block, (block or {}).get("message"))
         if name in WORK_TOOLS:
             return self.router.work(name, args, sid, t.source if t else "host", t and t.decision_id)
         if name == "temir_worker":
@@ -237,10 +312,19 @@ class Individual:
         return self.evolution.change(name, args, sid)
 
     def verify(self, final_response="", session_id="", turn_id="", **kw):
-        if t := self.turn(session_id, turn_id):
-            return t.verify(final_response)
+        if not guard_enabled(self.ctx):
+            return None
+        with self.lock:
+            if t := self.turn(session_id, turn_id):
+                return t.verify(final_response)
 
     def transform(self, response_text="", session_id="", turn_id="", **kw):
+        if not guard_enabled(self.ctx):
+            return strip_think(response_text)
+        return self._transform(response_text, session_id or "", turn_id)
+
+    @synchronized
+    def _transform(self, response_text, session_id, turn_id):
         t = self.turn(session_id, turn_id)
         text = visible(response_text)
         if t:
@@ -268,7 +352,9 @@ class Individual:
         if text != response_text:
             return text or "No visible answer was produced."
 
+    @synchronized
     def end(self, session_id="", turn_id="", assistant_response="", **kw):
+        session_id = session_id or ""
         t = self.turn(session_id, turn_id)
         if not t:
             return
@@ -276,13 +362,14 @@ class Individual:
         self.router.busy.discard(session_id)
         if t.goal_id:
             self.router.round_ended(t.goal_id, session_id, t.decision_id)
-        if not t.decision_id and session_id not in self.continuations:
-            self.log.append("rd/abandoned", dict(phase=t.prep.phase), session_id, [t.prep.trigger["id"]])
+        if session_id not in self.continuations:
+            self._abandon(t)
         event = self.log.append("assistant/message", dict(text=visible(assistant_response), cue=t.cue[:600],
                                 source=t.source, turn_id=turn_id), session_id, [t.prep.trigger["id"], t.decision_id])
         if t.source == "user" and session_id not in self.continuations:
-            self.submit(lambda: self.extract(t.prep.trigger))
-            self.submit(lambda: self.extract(event))
+            for message in (t.prep.trigger, event):
+                if message["data"]["text"].strip():
+                    self.submit(lambda message=message: self.extract(message))
 
     def worker_start(self, parent_session_id="", child_session_id="", child_goal="",
                      parent_turn_id="", child_subagent_id=None, **kw):
@@ -338,7 +425,7 @@ class Individual:
             if not d or log.latest("rd/outcome", cause=d["id"]):
                 continue
             reply = log.latest("assistant/message", cause=d["id"])
-            if (reply and time.time()-reply["ts"] >= 600 and
+            if (reply and reply["data"].get("text") and time.time()-reply["ts"] >= 600 and
                     not log.latest("rd/outcome-failed", cause=d["id"])):
                 self.outcomes.evaluate(d)
         last = log.latest("self/integration")
@@ -360,9 +447,10 @@ class Individual:
         self.birth()
         return self.router.admit(source, text, session_key)
 
+    @synchronized
     def close(self, session_id="", session_key="", **kw):
         for sid, t in list(self.turns.items()):
-            if sid == session_id or (session_key and t.key == session_key):
+            if (sid == (session_id or "") and (session_id or not session_key)) or (session_key and t.key == session_key):
                 self.turns.pop(sid, None)
                 self.router.busy.discard(sid)
                 self.router.routes.pop(sid, None)

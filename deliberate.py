@@ -1,24 +1,25 @@
-"""One preparation per stimulus. Invalid answers never open the action gate."""
+"""One optional preparation per stimulus, with evidence-backed subtraction."""
 from __future__ import annotations
 
 from copy import deepcopy
+import json
 from threading import RLock
 
 from .judgments import active_matters, field, procedures, require, strings, versions
 from .ledger import clean, encode, inline, similarity, terms
 from .outcome_jitrl import History, adjust, nearby, neighbors, params
 
-CONTRACT = """Call deliberate with all six fields. situation and drive are nonempty text.
+CONTRACT = """For a new deliberation, give situation and drive as nonempty text.
 activated is an array of current matter or goal IDs. people is an array of {who, relevant:[facts]}.
 candidates contains 2–4 distinct {action, prediction, confidence, excluded, reason}.
 Use integer confidence percentages totaling 100. excluded is boolean. Give a first-person
 reason for each subtraction and an empty string otherwise. Retain at least one option.
-A compiled option includes skill and skill_input (object). experiences is required even when [].
+A compiled option includes skill and skill_input (object). Use experiences: [] if none were shown.
 For each shown E ID give exactly one {id, sameSituation:boolean, sameAction:[1-based candidate
 numbers], sameExcluded:[1-based numbers matching past exclusions]}. Arrays may be empty.
 sameExcluded is mandatory for any experience with past exclusions.
 When asked for partial answers, supply just the requested field."""
-REVIEW = """Only judgments. For every listed candidate give one {candidate:1-based number,
+REVIEW = """Supply judgments. For every listed candidate give one {candidate:1-based number,
 decision:'keep' or 'lift', why:nonempty explanation, refs:['X1',...]}. Cite at least one
 X ID listed for that candidate. keep maintains subtraction. lift restores the option."""
 DONE = ("Preparation is complete. You decide how to proceed. If acting or checking, call the "
@@ -42,7 +43,7 @@ INSPECTIONS = {"screenshot", "observe", "look", "inspect", "snapshot", "cursor_p
 
 
 def looking(name, args=None):
-    args = args or {}
+    args = args if isinstance(args, dict) else {}
     if name in READ_ONLY:
         return True
     action = args.get("action", args.get("op", args.get("operation")))
@@ -52,6 +53,76 @@ def looking(name, args=None):
     if name in {"file", "filesystem", "emacs_org"}:
         return action in ("read", "list", "stat", "search", "get_entry", "agenda_summary")
     return name == "temir_worker" and action == "status"
+
+
+def _container(value):
+    """Decode structured fields only. Never reinterpret free-form predictions or actions."""
+    if isinstance(value, str) and value.lstrip().startswith(("[", "{")):
+        try:
+            return json.loads(value)
+        except (ValueError, RecursionError):
+            pass  # The field validator will report the bad shape.
+    return value
+
+
+def _array(value, *, records=False, scalar=False):
+    value = _container(value)
+    if isinstance(value, list) and len(value) == 1:
+        # Hermes may have wrapped an encoded array as a single string item.
+        decoded = _container(value[0])
+        if isinstance(decoded, list):
+            value = decoded
+    if records and isinstance(value, dict):
+        value = [value]
+    if scalar and isinstance(value, str) and not value.lstrip().startswith(("[", "{")):
+        value = [value]
+    if records and isinstance(value, list):
+        return [_container(item) for item in value]
+    return value
+
+
+def _person(item):
+    if isinstance(item, str) and not item.lstrip().startswith(("[", "{")):
+        return dict(who=item, relevant=[])
+    if isinstance(item, dict):
+        return dict(who=item.get("who", item.get("name")),
+                    relevant=_array(item.get("relevant", item.get("facts", [])), scalar=True))
+    return item
+
+
+def normalize(args, *, review=False):
+    """Return a fresh, canonical answer for both live decisions and procedure probes."""
+    args = _container(deepcopy(args))
+    if not isinstance(args, dict):
+        return {}
+    if review:
+        rows = _array(args.get("judgments"), records=True)
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                number = row.get("candidate")
+                if isinstance(number, str) and number.strip() in ("1", "2", "3", "4"):
+                    row["candidate"] = int(number)
+                row["refs"] = _array(row.get("refs"), scalar=True)
+        return {"judgments": rows}
+    a = args
+    if "activated" in a:
+        a["activated"] = _array(a["activated"])
+    if "people" in a:
+        people = _array(a["people"], records=True, scalar=True)
+        a["people"] = [_person(p) for p in people] if isinstance(people, list) else people
+    for key, fields in (("candidates", ("skill_input",)), ("experiences", ("sameAction", "sameExcluded"))):
+        if key not in a:
+            continue
+        rows = a[key] = _array(a[key], records=True)
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict):
+                    for k in fields:
+                        if k in row:
+                            row[k] = _container(row[k]) if k == "skill_input" else _array(row[k])
+    return a
 
 
 def validate_base(a, inputs):
@@ -71,7 +142,7 @@ def validate_base(a, inputs):
         excluded = field(c, "excluded", bool)
         reason = field(c, "reason", blank=True)
         require(bool(reason.strip()) == excluded, "Give a reason exactly when excluded")
-        if c.get("skill") or "skill_input" in c:
+        if c.get("skill") is not None or c.get("skill_input") is not None:
             require(field(c, "skill") in inputs["skills"], "Choose an adopted skill")
             field(c, "skill_input", dict)
     require(len(actions) == len(choices), "Candidate actions must differ")
@@ -79,6 +150,11 @@ def validate_base(a, inputs):
 
 
 def validate_experiences(a, inputs):
+    if not inputs["shown"]:
+        require(a.get("experiences") in (None, "", []),
+                "No past experiences were shown; pass experiences: []")
+        a["experiences"] = []
+        return
     by_event_id = {
         e["id"]: k for k, e in inputs["shown"].items()
         if isinstance(e, dict) and isinstance(e.get("id"), str) and e["id"]
@@ -124,10 +200,12 @@ def validate_review(a, inputs):
 
 
 class Deliberation:
-    def __init__(self, log, trigger, emit, stimulus="speech", recalled=()):
+    def __init__(self, log, trigger, emit, stimulus="speech", recalled=(), *, guard=False):
         self.log, self.trigger, self.emit = log, trigger, emit
         self.session, self.stimulus = trigger["session"], stimulus
         self.lock = RLock()
+        self.guarded = guard
+        self.started = False
         self.phase, self.decision, self.partial = "deliberate", None, None
         self.review = {}
         with log.transaction():
@@ -150,20 +228,26 @@ class Deliberation:
                                self_model=log.data("self/model"), narrative=log.data("self/narrative"))
 
     def notice(self):
-        return ("Temir preparation (internal). Looking is allowed before deliberate. Complete "
-                "deliberate before acting or answering.\n" +
-                "\n".join(p["text"] for p in self.procs.values()) + "\n" + CONTRACT + "\n" +
+        if self.guarded:
+            guidance = ("Looking is allowed before deliberate. Complete deliberate before acting or answering.\n"
+                        + CONTRACT)
+        else:
+            guidance = ("Use deliberate when it helps to weigh options, revisit exclusions or learn from "
+                        "experience. You can use tools and reply directly.")
+        return ("Temir preparation (internal). " + guidance + "\n" +
+                "\n".join(p["text"] for p in self.procs.values()) + "\n" +
                 encode({k: self.inputs[k] for k in ("shown", "active", "skills")}))
 
     def guard(self, name, args):
-        if self.phase != "done" and not looking(name, args):
+        if self.guarded and self.phase != "done" and not looking(name, args):
             return {"action": "block", "message": f"No execution. Complete deliberate ({self.phase}) first."}
 
     def answer(self, args):
         with self.lock:
             if self.phase == "done":
                 return self.done()
-            a = clean(deepcopy(args))
+            self.started = True
+            a = clean(normalize(args, review=self.phase == "review"))
             if self.phase == "review":
                 try:
                     validate_review(a, self.review)

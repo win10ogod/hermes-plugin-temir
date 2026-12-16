@@ -1,5 +1,114 @@
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from support import Life, change, plan
+from support import Life, change, plan, temir
+
+
+class DefaultRuntimeTests(Life):
+    def test_no_blocks_or_continuations_in_any_source(self):
+        for enabled in (None, False, "false", "true", 1):
+            self.ctx.settings["guard"] = enabled
+            self.assertIsNone(self.p.guard("terminal", None, "missing"))
+        self.ctx.settings.clear()
+        t = self.begin()
+        self.assertIn("when it helps", t.prep.notice())
+        self.assertNotIn("before acting", t.prep.notice())
+        self.assertIsNone(self.p.verify("All done", "s"))
+        self.assertIsNone(self.p.transform("All done", "s"))
+        self.choose(plan(exclude=True))
+        for source in ("goal", "thought", "host", "task", "user"):
+            t.source = source
+            t.yielded = True
+            for tool in (*temir.TOOLS, "terminal", "send_message", "write_file", "computer"):
+                self.assertIsNone(self.p.guard(tool, {"action":"click"}, "s", "a"))
+                self.assertIsNone(self.p.guard(tool, {}, "s", "different"))
+        self.assertFalse(t.receipts)
+        self.assertIsNone(self.p.verify("All done", "s"))
+        self.assertIsNone(self.p.transform("All done", "s"))
+        self.assertFalse(self.ctx.messages)
+
+    def test_preserve_claims_copies_and_promises(self):
+        self.begin()
+        self.choose()
+        self.assertIsNone(self.p.transform("I'll open Safari now.", "s"))
+        self.assertIsNone(self.p.verify("I'll open Safari now.", "s"))
+        self.p.receipt("computer", result="denied", status="blocked", session_id="s")
+        old = "The old project report has many changes. " * 4
+        self.log.append("assistant/message", {"text":old}, "s")
+        for draft in ("我已經打開了 Safari", "I opened Safari.", old):
+            self.assertIsNone(self.p.verify(draft, "s"))
+            self.assertIsNone(self.p.transform(draft, "s"))
+        self.assertEqual(self.p.transform("<think>hidden</think>I opened Safari.", "s"), "I opened Safari.")
+        self.assertFalse(self.ctx.messages)
+        self.assertFalse(self.p.continuations)
+
+    def test_only_strip_think_blocks(self):
+        for original in ("", None, "  ", "  keep formatting\n", "<analysis>text</analysis>",
+                         "literal </think>", "<think>unfinished", "  <thinking>hi</thinking>", []):
+            self.assertIsNone(self.p.transform(original))
+        self.assertEqual(self.p.transform("<think>hidden</think>"), "")
+        self.assertEqual(self.p.transform("<think>a\nb</think>\nOne<THINK>two</THINK>!"), "One!")
+
+    def test_optional_preparation_and_empty_replies(self):
+        self.assertIsNone(self.p.begin(None, "a", "[Temir continuation stale]"))
+        self.p.end(None, "a", None)
+        self.assertEqual(self.log.data("assistant/message")["text"], "")
+        self.assertFalse(self.p.router.busy)
+        self.begin(cue=[{"type":"text","text":None}, {"type":"text","text":"hello"}])
+        t = self.begin(tid="b")
+        request = {"messages":[{"role":"user","content":"hello"}],
+                   "tools":[None, {}, {"function":{"name":None}}, "lookup"]}
+        self.p.request(request, "s")
+        self.assertEqual(t.tools, ("lookup",))
+        self.p.tool("appraise", dict(text="ok", reason="test", reconsider=False,
+                                    evidence=[t.prep.trigger["id"]]), "s")
+        self.p.end("s", "b", "")
+        self.assertFalse(self.log.browse("rd/abandoned"))
+        self.begin(tid="c")
+        self.choose(plan(exclude=True))
+        self.p.end("s", "c", "finished")
+        self.assertEqual(self.log.data("rd/abandoned")["phase"], "review")
+
+    def test_auto_init_deliberate_and_late_receipt(self):
+        result = self.p.tool("deliberate", plan(), session_id="split", user_task="open Safari")
+        t = self.p.turn("split")
+        self.assertEqual(result["decision_id"], t.decision_id)
+        self.assertEqual(t.cue, "open Safari")
+        self.p.receipt("computer", result="ok", session_id="split", turn_id="b")
+        self.assertEqual(t.turn_id, "b")
+        self.assertTrue(self.log.latest("tool", cause=t.decision_id))
+        self.p.receipt("computer", result="late", session_id="split", turn_id="old")
+        self.assertEqual(len(t.receipts), 1)
+        self.p.end("split", "b", "finished")
+        self.p.receipt("computer", session_id="split", turn_id="c")
+        self.assertIsNot(self.p.turn("split", "c"), t)
+        self.assertFalse(self.log.browse("user/message"))
+
+    def test_auto_init_multimodal_receipts(self):
+        content = [dict(type="image_url", image_url={"url":"private image"}),
+                   dict(type="text", text=None), dict(type="text", text="screen")]
+        result = dict(_multimodal=True, text_summary="summary", content=content, audio=b"private audio")
+        for raw, expected in ((result, "summary"), (dict(result, text_summary=None), "screen"),
+                              (dict(result, text_summary="", content=None), ""), (None, "")):
+            self.p.receipt("computer", {"action":"screenshot"}, raw, None, "a", status=None)
+            self.assertEqual(self.log.data("tool")["output"], expected)
+        self.assertNotIn("private", self.log.log.read_text())
+        self.assertEqual(len(self.p.turn("").receipts), 4)
+        self.assertEqual(self.p.tool("deliberate", plan(), None)["phase"], "done")
+        self.assertEqual(len(self.log.browse("message/recovered")), 1)
+
+    def test_concurrent_recovery_shares_one_turn_and_decision(self):
+        def call(i):
+            if i % 2:
+                return self.p.tool("deliberate", plan(), session_id="s", turn_id="a")["decision_id"]
+            self.p.receipt("terminal", result=str(i), session_id="s", turn_id="a", tool_call_id=str(i))
+        with ThreadPoolExecutor(8) as pool:
+            ids = set(pool.map(call, range(20)))
+        t = self.p.turn("s", "a")
+        self.assertEqual(ids, {None, t.decision_id})
+        self.assertEqual(len(self.ctx.events), 1)
+        self.assertEqual(len(self.log.browse("message/recovered")), 1)
+        self.assertEqual(len(t.receipts), 10)
+        self.assertEqual(len(self.log.browse("tool", cause=t.prep.trigger["id"])), 10)
 
 
 class RuntimeTests(Life):
@@ -47,6 +156,22 @@ class RuntimeTests(Life):
         raw += [dict(role="assistant", content=""), dict(role="tool", content="ok")]
         self.assertEqual(step()[-1]["role"], "tool")
         self.assertEqual(step(permissions={"desktop":False})[-1]["role"], "user")
+
+class GuardedRuntimeTests(Life):
+    def setUp(self):
+        super().setUp()
+        self.ctx.settings["guard"] = True
+
+    def test_explicit_enforcement_with_and_without_a_turn(self):
+        self.assertEqual(self.p.guard("terminal", {}, "s")["action"], "block")
+        self.assertEqual(self.p.begin("s", "x", "[Temir continuation stale]")["action"], "block")
+        t = self.begin()
+        self.assertIn("before acting", t.prep.notice())
+        self.assertEqual(self.p.verify("reply", "s")["action"], "continue")
+        self.p.end("s", "a", "reply")
+        self.assertTrue(self.log.latest("rd/abandoned", cause=t.prep.trigger["id"]))
+        self.assertEqual(self.p.tool("deliberate", plan(), "s", turn_id="b")["phase"], "done")
+        self.assertIsNone(self.p.guard("terminal", {}, "s", "b"))
 
     def test_action_promise_continues_once(self):
         self.begin()

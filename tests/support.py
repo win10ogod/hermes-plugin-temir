@@ -40,7 +40,11 @@ class Context:
     def __init__(self):
         self.tools, self.hooks, self.subscriptions, self.idle, self.middleware = {}, {}, {}, {}, {}
         self.answers, self.calls, self.events, self.messages = [], [], [], []
+        self.settings = {}
         self.llm = self
+
+    def get_config(self, key, default=None):
+        return self.settings.get(key, default)
 
     def complete(self, messages, **options):
         self.calls.append((messages, options))

@@ -23,11 +23,16 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
+def text_parts(parts):
+    return "\n".join(p["text"] for p in parts if isinstance(p, dict)
+                     and p.get("type") in ("text", "output_text", "input_text")
+                     and isinstance(p.get("text"), str))
+
+
 def visible(text):
     """Discard separately tagged reasoning before using assistant content."""
     if isinstance(text, list):
-        text = "\n".join(p.get("text", "") for p in text if isinstance(p, dict)
-                         and p.get("type") in ("text", "output_text", "input_text"))
+        text = text_parts(text)
     if not isinstance(text, str):
         return ""
     text = re.sub(r"(?is)<(think|thinking|reasoning|analysis)\b[^>]*>.*?(?:</\1\s*>|\Z)", "", text)

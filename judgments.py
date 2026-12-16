@@ -41,12 +41,15 @@ def active_matters(log):
     return {e["id"]: e["data"] for e in sorted(events, key=lambda e: not e["data"]["forOther"])}
 
 
-def parse_answer(result):
+def parse_answer(result, purpose=None):
     raw = result if isinstance(result, str) else getattr(result, "text", "")
     text = visible(raw)
     match = re.fullmatch(r"[\x60]{3}(?:json)?\s*(.*?)\s*[\x60]{3}", text, re.S)
     answer = json.loads(match[1] if match else text, parse_constant=lambda _: None)
     require(isinstance(answer, dict), "Expected one JSON object")
+    if purpose in ("deliberate", "subtract"):
+        from .deliberate import normalize
+        answer = normalize(answer, review=purpose == "subtract")
     return clean(answer)
 
 
@@ -76,7 +79,7 @@ class Judgments:
                 problem = "Model call failed (" + type(exc).__name__ + ")"
             else:
                 try:
-                    answer = parse_answer(result)
+                    answer = parse_answer(result, purpose)
                     validate(answer)
                     problem = ""
                 except (ValueError, KeyError, TypeError, IndexError) as exc:

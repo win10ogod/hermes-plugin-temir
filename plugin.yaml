@@ -45,6 +45,10 @@ listens:
   - skillcompiler:skill_executed
   - skillcompiler:skill_revised
 config_schema:
+  guard:
+    type: boolean
+    default: false
+    description: Require deliberation before acting and enable reply checks and follow-ups.
   channels:
     type: list
     default: []
