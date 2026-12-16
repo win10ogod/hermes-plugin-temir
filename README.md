@@ -52,7 +52,8 @@ The first initialization records version 1 of both texts and the five seed proce
 - Use **one trusted individual per Hermes profile**. Memory is shared across its sessions and channels. Keep unrelated users in separate profiles. The default store is `plugin_data_dir("temir")/life/`. `TEMIR_HOME` explicitly overrides the profile root for isolated lives. Never share that override across tenants. The authoritative `log.jsonl` is append-only. Its byte-offset, word and cause index is rebuildable. Back up the log and protect the directory. Reset preserves history. The plugin never opens Hermes's conversation database.
 - Redaction runs before persistence and extracted facts receive additional filtering. Treat the log as private. Pattern matching cannot identify every secret. No credentials are needed for the offline tests. In operation the host's active model handles fact extraction, comparisons, triage, reflection, drift checks and proposal probes. These calls can incur charges even with proactivity off. The plugin does not change thinking settings. Only visible model content is parsed.
 - Set `plugins.entries.temir.settings.channels` to a list of allowed platform names or chat IDs. The default empty list accepts all. Pre-dispatch drops noise. Semantic group triage, speculative analysis, read-only prefetch and thread delivery run after Hermes admission. Worker inboxes arrive at the next model step. The source order is human, task or goal, thought, then host. New human input preempts autonomous work. External effects still follow Hermes approvals.
-- Hermes schedules idle tasks at most hourly. The watchdog runs outside the worker loop within Hermes. It needs a running host. Live worker capabilities expire with the process. Persistent goals and event links survive. Background outreach requires proactivity on, an available route and a human reply between initiatives. Gateway injection also requires the operator's `plugins.entries.temir.allow_gateway_injection` setting.
+- Under `plugins.entries.temir.settings`, `reflection_interval_minutes` defaults to 60 (minimum 5) and `reflection_min_idle_minutes` defaults to 15 (minimum 1). Hermes at `f5d5b38c` raises intervals below 60 minutes to one hour. The watchdog keeps its hourly schedule and runs outside the worker loop. It needs a running host. Live worker capabilities expire with the process. Persistent goals and event links survive.
+- Background outreach requires proactivity on, an available route and a human reply between initiatives. Gateway injection also requires `plugins.entries.temir.allow_gateway_injection`. Temir saves the Hermes route label when a human sends a keyed message. After a restart or a one-shot CLI turn, a thought without a session can use a saved chat route. Resetting or deleting a session retires its route.
 - The reply guard checks stale copies, refused operations and short unexecuted promises. Hermes at `f5d5b38c` calls `pre_verify` only after file edits. For a non-editing request, a one-use `ctx.inject_message` continuation can resume the same preparation when the host accepts it. It is a queued follow-up, so the client may show an interim notice. The tool list is preserved. A declined injection is reported. Text checks are heuristics.
 - SkillCompiler is optional. Temir consumes `skillcompiler:skill_proposed`, `skill_adopted`, `skill_executed` and `skill_revised` under that namespace. Adopted skills appear in preparation and runtime context. The outgoing events are `temir:deliberation_completed` and `temir:outcome_evaluated`. Receipts without an unambiguous association remain in the ledger.
 
@@ -91,6 +92,8 @@ Temir 是 Hermes Agent 1.0.4+ 的獨立開源外掛，採 MIT 授權。支援 Py
 
 - 用 `/temir status`、`/temir self`、`/temir opinions`、`/temir goals` 查看狀態、自我、看法與目標。
 - 用 `/temir proactive on` 或 `off` 管理主動發起。預設關閉。閒置時仍可私下反省與比對。這些輔助呼叫會使用目前模型，可能產生費用。開啟後，兩次主動開口之間必須先收到人的回話。人的要求優先。
+- 在 `plugins.entries.temir.settings` 設定反省間隔 `reflection_interval_minutes`（預設 60 分鐘，最短 5 分鐘）與所需閒置時間 `reflection_min_idle_minutes`（預設 15 分鐘，最短 1 分鐘）。Hermes 版本 `f5d5b38c` 會將不足一小時的排程間隔調為一小時。
+- 收到帶有路由標籤的真人訊息時，Temir 會記下該標籤。閘道重啟或執行單次 CLI 對話後，未指定對話的念頭仍可使用已儲存的路由。重設或刪除對話會停用對應路由。
 - 用 `hermes temir status`、`inspect`、`doctor` 檢查紀錄與索引。`hermes temir replay` 只做本機計算，依較早的歷史選參數，再用較新的歷史驗證。
 - 生命紀錄寫入外掛資料目錄的 `life/log.jsonl`。可用 `TEMIR_HOME` 指定隔離位置。請保護並備份日誌。機密過濾無法保證辨認所有敏感內容。
 
@@ -100,6 +103,6 @@ Temir 是 Hermes Agent 1.0.4+ 的獨立開源外掛，採 MIT 授權。支援 Py
 
 特密爾 `ADR-0008-own-procedures.md` 第 1 到 4 節規範思考、扣除、比對、整合與念頭的修訂。變更要有穩定性及適應性的證據。採用新做法前，須用真實歷史輸入重跑現行做法兩次、候選做法一次，並指出超出原有變動的差異。這是實作機制，尚無本外掛的人格成長實驗結論。
 
-架構參考 DeepSeek [Super-agent.md 原文](https://zhuanlan.zhihu.com/p/2099987320443237060) 第 2 到 6 節及上表列出的 Elisp 實作。常駐個體整合工作者回報，透過執行緒訂閱、摘要與因果連結按需追查。閒置監督會檢查停滯、偏離目標及連續無進展的回合。Hermes 排程最短間隔為一小時。SkillCompiler 為選用外掛。
+架構參考 DeepSeek [Super-agent.md 原文](https://zhuanlan.zhihu.com/p/2099987320443237060) 第 2 到 6 節及上表列出的 Elisp 實作。常駐個體整合工作者回報，透過執行緒訂閱、摘要與因果連結按需追查。閒置監督會檢查停滯、偏離目標及連續無進展的回合。SkillCompiler 為選用外掛。
 
 Hermes 此版本只在編輯檔案後觸發 `pre_verify`。若尚未執行就只說「好，我現在打開 Safari」，外掛會嘗試透過公開佇列接續一次原要求。閘道須允許注入訊息。若主機拒絕，會明確回報沒有執行。測試指令見上方，離線測試不代表真實模型、macOS 硬體或訊息通道的端到端結果。

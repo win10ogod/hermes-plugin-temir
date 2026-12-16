@@ -5,9 +5,85 @@ from support import Life, outcome, temir
 from temir.super_agent import fast_path, thread_id, channel_hint
 
 SOURCE = {"platform":"telegram", "thread_id":"topic", "chat_id":"room", "chat_type":"group"}
+DM = "agent:main:telegram:dm:12345"
 
 
 class RouterTests(Life):
+    def test_thought_restores_route_after_restart(self):
+        # The latest route change belongs to another session, the latest speech to s.
+        self.begin(session_key=DM)
+        self.p.close("s")
+        self.begin(sid="other", session_key=DM + ":topic")
+        self.p.close("other")
+        self.begin(session_key=DM)
+        self.p.end("s", "a", "hello")
+        self.p.close("s")
+        temir.commands.slash(self.p, "proactive on")
+
+        restarted = temir.Individual(self.ctx, self.home)
+        self.assertEqual(restarted.router.routes, {})
+        event = restarted.log.append("self/thought", {"now": True})
+        self.assertTrue(restarted.router.initiate("thought", event, "ask"))
+        msg, options = self.ctx.messages[0]
+        self.assertEqual(options, {"session_key": DM})
+        self.assertIsNone(restarted.begin("s", "auto", msg, session_key=DM))
+        self.assertEqual(restarted.turn("s").source, "thought")
+        self.assertFalse(restarted.router.tickets)
+        again = restarted.log.append("self/thought", {"now": True})
+        self.assertFalse(restarted.router.initiate("thought", again, "ask again"))
+        self.assertEqual(len(self.ctx.messages), 1)
+
+    def test_cli_turn_preserves_gateway_target_for_sessionless_thought(self):
+        self.begin(session_key=DM)
+        self.p.close("s")
+        temir.commands.slash(self.p, "proactive on")
+        cli = temir.Individual(self.ctx, self.home, executor=lambda fn: fn())
+        cli.begin("local-1", "cli", "one shot")
+        cli.end("local-1", "cli", "done")
+        self.assertFalse(self.log.data("user/message")["keyed"])
+
+        scoped = self.log.append("self/thought", {}, "s")
+        self.assertFalse(self.p.router.initiate("thought", scoped, "scoped"))
+        event = self.log.append("self/thought", {})
+        self.assertTrue(self.p.router.initiate("thought", event, "ask"))
+        msg, options = self.ctx.messages[0]
+        self.assertEqual(options, {"session_key": DM})
+        self.assertEqual(self.log.latest("router/initiative")["session"], "s")
+        self.assertEqual(self.p.router.tickets[msg], ("thought", event, "s"))
+        self.assertIsNone(self.p.begin("s", "auto", msg, session_key=DM))
+        self.assertEqual(self.p.turn("s").source, "thought")
+        self.assertEqual(self.log.latest("user/message")["session"], "local-1")
+
+    def test_only_changed_human_routes_are_recorded(self):
+        for key in (DM, DM, DM + ":topic"):
+            self.begin(session_key=key)
+            self.assertEqual(self.p.router.routes["s"], key)
+            self.p.close(session_key=key)
+            self.assertNotIn("s", self.p.router.routes)
+        self.begin(sid="worker", parent_session_id="s", session_key=DM)
+        self.begin(sid="cron", platform="cron", session_key=DM)
+        self.assertEqual([e["data"] for e in self.log.browse("router/route")],
+                         [dict(session="s", session_key=DM + ":topic"), dict(session="s", session_key=DM)])
+        self.assertFalse(self.log.recall("12345", record=False))
+
+    def test_reset_and_delete_retire_routes_even_after_finalize(self):
+        temir.register(self.ctx)
+        hooks = self.ctx.hooks
+        for sid in ("first", "second"):
+            hooks["pre_llm_call"](session_id=sid, user_message="hello", session_key=DM + sid)
+            hooks["on_session_finalize"](session_id=sid)
+        hooks["on_session_reset"](old_session_id="second", session_id="new")
+        restarted = temir.Individual(self.ctx, self.home)
+        temir.commands.slash(restarted, "proactive on")
+        event = self.log.append("self/thought", {})
+        self.assertFalse(restarted.router.initiate("thought", event, "no other chat for a keyed turn"))
+        self.log.append("user/message", dict(text="one shot", keyed=False), "local-1")
+        event = self.log.append("self/thought", {})
+        self.assertTrue(restarted.router.initiate("thought", event, "ask"))
+        self.assertEqual(self.ctx.messages[0][1], {"session_key": DM + "first"})
+        hooks["on_session_delete"](session_id="first")
+        self.assertFalse(self.log.data("router/route", session="first").get("session_key"))
+
     def test_fast_noise_and_slow_admission(self):
         event = dict(source=SOURCE, text="hello")
         self.assertEqual(fast_path(event, ["discord"])["action"], "skip")

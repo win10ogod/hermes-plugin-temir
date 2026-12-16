@@ -12,6 +12,10 @@ import time
 import uuid
 
 
+# Operational records remain inspectable but aren't experiences for recall or reflection.
+INTERNAL_KINDS = {"memory/aux", "memory/recall", "procedure/probe", "router/route"}
+
+
 def home_dir():
     if path := os.getenv("TEMIR_HOME"):
         return Path(path).expanduser().resolve()
@@ -229,7 +233,7 @@ class Ledger:
         db.execute("INSERT INTO events VALUES(?,?,?,?,?,?)",
                    (seq, event["id"], kind, event["session"], pos, end))
         db.executemany("INSERT INTO links VALUES(?,?)", ((c, seq) for c in event["causes"]))
-        if kind not in ("memory/aux", "memory/recall", "procedure/probe", "rd/replay"):
+        if kind not in INTERNAL_KINDS and kind != "rd/replay":
             tokens = terms(encode(event["data"])[:16000])
             db.executemany("INSERT INTO words VALUES(?,?)", ((w, seq) for w in tokens))
 
@@ -360,7 +364,7 @@ class Ledger:
                     adjacent = [self.latest(id=c) for c in e["causes"][:limit]]
                     adjacent += self.browse(cause=e["id"], limit=limit, before=before)
                     for a in adjacent:
-                        if a and a["kind"] not in ("memory/aux", "memory/recall", "procedure/probe") and a["id"] not in found:
+                        if a and a["kind"] not in INTERNAL_KINDS and a["id"] not in found:
                             next_hop[a["id"]] = a
                 frontier = list(next_hop.values())[:limit-len(found)]
                 found.update((e["id"], e) for e in frontier)

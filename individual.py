@@ -185,17 +185,20 @@ class Individual:
         else:
             source = "user"
             self.router.busy.add(sid)
-            self.router.routes[sid] = key or None
             cause = self.router.admissions.pop(key, None)
             self.continuations.pop(sid, None)
         if previous:
             self._abandon(previous)
         self.rhythm.observe(human=source == "user")
-        prior_speech = self.log.latest("user/message", session=sid) if source == "user" else None
-        trigger = self.log.append("user/message" if source == "user" else "message/"+source,
-                                  dict(text=cue, source=source, turn_id=turn_id, keyed=bool(key),
-                                       preview=cause["data"].get("preview") if cause else None),
-                                  sid, [cause and cause["id"]])
+        with self.log.transaction():
+            prior_speech = self.log.latest("user/message", session=sid) if source == "user" else None
+            if source == "user" and key:
+                self.router.record_route(sid, key)
+                self.router.routes[sid] = key
+            trigger = self.log.append("user/message" if source == "user" else "message/"+source,
+                                      dict(text=cue, source=source, turn_id=turn_id, keyed=bool(key),
+                                           preview=cause["data"].get("preview") if cause else None),
+                                      sid, [cause and cause["id"]])
         if source == "user":
             for turn in list(self.turns.values()):
                 if turn.source in ("goal", "thought", "host"):
@@ -438,14 +441,20 @@ class Individual:
             reply = log.latest("assistant/message", cause=d["id"])
             if (reply and reply["data"].get("text") and time.time()-reply["ts"] >= 600 and
                     not log.latest("rd/outcome-failed", cause=d["id"])):
-                self.outcomes.evaluate(d)
+                try:
+                    self.outcomes.evaluate(d)
+                except ValueError as exc:
+                    logger.warning("Temir idle outcome evaluation failed (%s)", exc)
         last = log.latest("self/integration")
         reconsider = any(log.data(k, after=last["seq"] if last else 0).get("reconsider")
                          for k in ("rd/outcome", "appraisal"))
-        if reconsider:
-            self.evolution.integrate("", deep=True)
-        else:
-            self.evolution.resume()
+        try:
+            if reconsider:
+                self.evolution.integrate("", deep=True)
+            else:
+                self.evolution.resume()
+        except ValueError as exc:
+            logger.warning("Temir idle %s failed (%s)", "integration" if reconsider else "resume", exc)
         return self.rhythm.idle()
 
     def watchdog(self, run=None):
@@ -460,9 +469,25 @@ class Individual:
 
     @synchronized
     def close(self, session_id="", session_key="", **kw):
-        for sid, t in list(self.turns.items()):
-            if (sid == (session_id or "") and (session_id or not session_key)) or (session_key and t.key == session_key):
-                self.turns.pop(sid, None)
-                self.router.busy.discard(sid)
-                self.router.routes.pop(sid, None)
-                self.continuations.pop(sid, None)
+        sessions = {session_id or ""} if session_id or not session_key else set()
+        if session_key:
+            self.router.admissions.pop(session_key, None)
+            sessions.update(sid for sid, t in self.turns.items() if t.key == session_key)
+        for sid in sessions:
+            self.turns.pop(sid, None)
+            self.continuations.pop(sid, None)
+            self.router.close(sid)
+
+    @synchronized
+    def forget_session(self, session_id="", old_session_id="", deleted_ids=None, session_key="", **kw):
+        # Gateway resets report the new session as session_id. Retire the old one.
+        with self.log.transaction():
+            sessions = set(deleted_ids or ())
+            if old_session_id or session_id:
+                sessions.add(old_session_id or session_id)
+            elif session_key:
+                sessions.update(e["session"] for e in self.log.latest_per_session("router/route")
+                                if e["data"]["session_key"] == session_key)
+            for sid in sessions:
+                self.close(sid)
+                self.router.record_route(sid, None)

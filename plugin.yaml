@@ -57,3 +57,11 @@ config_schema:
     type: string
     default: ""
     description: Optional path to a YAML or JSON mapping, used only at birth.
+  reflection_interval_minutes:
+    type: number
+    default: 60
+    description: Minutes between reflection runs. Temir requests at least 5 minutes. Hermes may enforce a longer interval.
+  reflection_min_idle_minutes:
+    type: number
+    default: 15
+    description: Minutes of inactivity required for reflection, with a minimum of 1 minute.

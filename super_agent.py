@@ -59,6 +59,21 @@ class Router:
     def proactive(self):
         return self.log.data("settings/proactivity").get("enabled", False) is True
 
+    def record_route(self, sid, key):
+        """A null route retires the previous label on explicit reset or deletion."""
+        with self.log.transaction():
+            if self.log.data("router/route", session=sid).get("session_key") != key:
+                self.log.append("router/route", dict(session=sid, session_key=key), sid)
+
+    def close(self, sid):
+        self.busy.discard(sid)
+        key = self.routes.pop(sid, None)
+        if key:
+            self.admissions.pop(key, None)
+        for msg, (_, _, target) in list(self.tickets.items()):
+            if target == sid:
+                del self.tickets[msg]
+
     def admit(self, source, text, session_key):
         """Only admitted messages may enter the model, worker inboxes or persistent log."""
         thread = thread_id(source)
@@ -231,14 +246,21 @@ class Router:
                 active = self.log.current("goal/work", "goal_id").get(event["data"]["goal_id"])
                 if active != event or active["data"]["status"] != "active":
                     return False
-            msg = f"[Temir internal {source} {uuid.uuid4().hex}] {text}"
-            key = self.routes.get(user["session"])
+            target = user["session"]
+            key = self.routes.get(target) or self.log.data("router/route", session=target).get("session_key")
             if user["data"].get("keyed") and not key:
                 return False
+            # A CLI turn counts as speech, but only unscoped initiatives may change destination.
+            if not key and not event["session"]:
+                for route in self.log.latest_per_session("router/route"):
+                    if route["data"]["session_key"]:
+                        target, key = route["session"], route["data"]["session_key"]
+                        break
+            msg = f"[Temir internal {source} {uuid.uuid4().hex}] {text}"
             if not self.ctx.inject_message(msg, session_key=key):
                 return False
-            self.tickets[msg] = (source, event, user["session"])
-            self.log.append("router/initiative", dict(source=source), user["session"], [event["id"]])
+            self.tickets[msg] = (source, event, target)
+            self.log.append("router/initiative", dict(source=source), target, [event["id"]])
             if source == "goal":
                 self.log.append("goal/work", dict(event["data"], scheduled=True), event["session"], [event["id"]])
             return True

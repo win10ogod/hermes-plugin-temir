@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from .judgments import active_matters, field, procedures, require, strings
-from .ledger import inline
+from .ledger import INTERNAL_KINDS, inline
 from .outcome_jitrl import replay
 
 SEEDS = {
@@ -137,7 +137,7 @@ class Evolution:
         log = self.log
         last = log.latest("self/integration")
         events = log.browse(after=last["seq"] if last else 0, limit=120)
-        useful = [inline(e) for e in events if e["kind"] not in ("memory/aux", "memory/recall", "procedure/probe")]
+        useful = [inline(e) for e in events if e["kind"] not in INTERNAL_KINDS]
         inputs = dict(deep=deep, recent=useful[:30], self_model=log.data("self/model"),
                       narrative=log.data("self/narrative"), procedures=procedures(log),
                       open_matters=active_matters(log), decisions=log.browse("procedure/decision", limit=3))
