@@ -17,6 +17,11 @@ def attr(obj, name, default=""):
     return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
 
 
+def is_local_route(key):
+    parts = key.split(":") if isinstance(key, str) else []
+    return len(parts) >= 3 and parts[2] == "local"
+
+
 def channel_hint(surface):
     if surface.lower() in ("telegram", "discord", "slack", "signal", "whatsapp", "im", "wechat"):
         return "IM. Brief, low-noise conclusions and decisions."
@@ -253,12 +258,26 @@ class Router:
             # A CLI turn counts as speech, but only unscoped initiatives may change destination.
             if not key and not event["session"]:
                 for route in self.log.latest_per_session("router/route"):
-                    if route["data"]["session_key"]:
-                        target, key = route["session"], route["data"]["session_key"]
+                    rkey = route["data"]["session_key"]
+                    if rkey and not is_local_route(rkey):
+                        target, key = route["session"], rkey
                         break
             msg = f"[Temir internal {source} {uuid.uuid4().hex}] {text}"
             if not self.ctx.inject_message(msg, session_key=key):
-                return False
+                if event["session"] or not is_local_route(key):
+                    return False
+                # An ephemeral local CLI session may have closed since the user spoke;
+                # fall back to the most recent durable messaging route for unscoped initiatives.
+                fallback = None
+                for route in self.log.latest_per_session("router/route"):
+                    rkey = route["data"]["session_key"]
+                    if rkey and not is_local_route(rkey):
+                        if self.ctx.inject_message(msg, session_key=rkey):
+                            fallback = route["session"]
+                            break
+                if fallback is None:
+                    return False
+                target = fallback
             self.tickets[msg] = (source, event, target)
             self.log.append("router/initiative", dict(source=source), target, [event["id"]])
             if source == "goal":

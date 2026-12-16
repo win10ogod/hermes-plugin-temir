@@ -54,6 +54,34 @@ class RouterTests(Life):
         self.assertEqual(self.p.turn("s").source, "thought")
         self.assertEqual(self.log.latest("user/message")["session"], "local-1")
 
+    def test_closed_local_gateway_session_falls_back_to_durable_route(self):
+        local_key = "agent:main:local:dm:local-dead"
+        self.begin(session_key=DM)
+        self.p.close("s")
+        self.begin(sid="local-dead", session_key=local_key)
+        self.p.end("local-dead", "a", "done")
+        self.p.close("local-dead")
+        temir.commands.slash(self.p, "proactive on")
+
+        orig_inject = self.ctx.inject_message
+        tried = []
+
+        def inject(content, **options):
+            tried.append(options.get("session_key"))
+            if options.get("session_key") == local_key:
+                return False
+            return orig_inject(content, **options)
+
+        self.ctx.inject_message = inject
+        event = self.log.append("self/thought", {"now": True})
+        self.assertTrue(self.p.router.initiate("thought", event, "ask"))
+        self.assertEqual(tried, [local_key, DM])
+        msg, options = self.ctx.messages[-1]
+        self.assertEqual(options, {"session_key": DM})
+        self.assertEqual(self.log.latest("router/initiative")["session"], "s")
+        self.assertIsNone(self.p.begin("s", "auto", msg, session_key=DM))
+        self.assertEqual(self.p.turn("s").source, "thought")
+
     def test_only_changed_human_routes_are_recorded(self):
         for key in (DM, DM, DM + ":topic"):
             self.begin(session_key=key)
