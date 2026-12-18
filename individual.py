@@ -10,7 +10,7 @@ import uuid
 
 from .deliberate import Deliberation, looking
 from .judgments import Judgments, active_matters, field, require, strings
-from .ledger import Ledger, clean, encode, grounded_facts, inline, text_parts, visible
+from .ledger import Ledger, clean, clean_cue, encode, grounded_facts, inline, text_parts, visible
 from .outcome_jitrl import Outcomes
 from .runtime_guard import Turn, strip_think
 from .self_evolution import Evolution, SEEDS
@@ -150,10 +150,6 @@ class Individual:
         if turn and not turn.ended and (not tid or not turn.turn_id or turn.turn_id == tid):
             return turn
 
-    def _abandon(self, t):
-        if not t.decision_id and (t.prep.guarded or t.prep.started):
-            self.log.append("rd/abandoned", dict(phase=t.prep.phase), t.prep.session, [t.prep.trigger["id"]])
-
     @synchronized
     def begin(self, session_id="", turn_id="", user_message="", parent_session_id="", platform="", **kw):
         self.birth()
@@ -161,6 +157,8 @@ class Individual:
         cue = text_of(user_message)
         previous = self.turn(sid)
         if previous and turn_id and previous.turn_id == turn_id:
+            if not parent_session_id and platform not in ("cron", "system"):
+                previous.redirect(cue)
             return
         if guard_enabled(self.ctx) and cue.startswith("[Temir continuation "):
             ticket = self.continuations.pop(sid, None)
@@ -184,11 +182,12 @@ class Individual:
             source = "host"
         else:
             source = "user"
+            cue = clean_cue(cue)
             self.router.busy.add(sid)
             cause = self.router.admissions.pop(key, None)
             self.continuations.pop(sid, None)
         if previous:
-            self._abandon(previous)
+            previous.abandon()
         self.rhythm.observe(human=source == "user")
         with self.log.transaction():
             prior_speech = self.log.latest("user/message", session=sid) if source == "user" else None
@@ -213,13 +212,11 @@ class Individual:
         self._prepare(trigger, turn_id, source, key, platform, cause)
 
     def _prepare(self, trigger, turn_id, source, key, platform="", cause=None):
-        sid, cue = trigger["session"], trigger["data"]["text"]
+        sid = trigger["session"]
         surface = self.ctx.session_surface() or platform or "cli"
-        recalled = self.log.recall(cue, sid, before=trigger["seq"]) if cue else []
-        recalled = [e for e in recalled if e["id"] != trigger["id"]]
         stim = {"user": "speech", "thought": "thought"}.get(source, "event")
-        prep = Deliberation(self.log, trigger, self.ctx.emit, stim, recalled, guard=guard_enabled(self.ctx))
-        self.turns[sid] = Turn(prep, turn_id or "", source, surface, [inline(e) for e in recalled],
+        prep = Deliberation(self.log, trigger, self.ctx.emit, stim, guard=guard_enabled(self.ctx))
+        self.turns[sid] = Turn(prep, turn_id or "", source, surface, prep.inputs["recalled"],
                                thread=cause["data"].get("thread", "") if cause else "", key=key,
                                goal_id=cause["data"]["goal_id"] if source == "goal" else "")
         return self.turns[sid]
@@ -242,6 +239,8 @@ class Individual:
             worker = None
         source = "task" if worker or kw.get("parent_session_id") else "user"
         cue = text_of(kw.get("user_message") or kw.get("user_task"))
+        if source == "user":
+            cue = clean_cue(cue)
         trigger = self.log.append("message/recovered", dict(text=cue, source=source, turn_id=tid),
                                   sid, [worker and worker["id"]])
         return self._prepare(trigger, tid, source, key, kw.get("platform"), worker)
@@ -377,7 +376,7 @@ class Individual:
         if t.goal_id:
             self.router.round_ended(t.goal_id, session_id, t.decision_id)
         if session_id not in self.continuations:
-            self._abandon(t)
+            t.abandon()
         event = self.log.append("assistant/message", dict(text=visible(assistant_response), cue=t.cue[:600],
                                 source=t.source, turn_id=turn_id), session_id, [t.prep.trigger["id"], t.decision_id])
         if t.source == "user" and session_id not in self.continuations:

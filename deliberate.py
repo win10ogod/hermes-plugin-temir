@@ -1,4 +1,4 @@
-"""One optional preparation per stimulus, with evidence-backed subtraction."""
+"""Optional preparation and re-deliberation with evidence-backed subtraction."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -200,7 +200,7 @@ def validate_review(a, inputs):
 
 
 class Deliberation:
-    def __init__(self, log, trigger, emit, stimulus="speech", recalled=(), *, guard=False):
+    def __init__(self, log, trigger, emit, stimulus="speech", recalled=None, *, guard=False):
         self.log, self.trigger, self.emit = log, trigger, emit
         self.session, self.stimulus = trigger["session"], stimulus
         self.lock = RLock()
@@ -208,13 +208,16 @@ class Deliberation:
         self.started = False
         self.phase, self.decision, self.partial = "deliberate", None, None
         self.review = {}
+        cue = trigger["data"]["text"]
+        if recalled is None:
+            recalled = log.recall(cue, self.session, before=trigger["seq"]) if cue else []
+            recalled = [e for e in recalled if e["id"] != trigger["id"]]
         with log.transaction():
             self.through = log.latest()["seq"]
             self.memory = History(log).at(self.through)
             self.params = params(log)
             procs = procedures(log)
             self.procs = {k: procs[k] for k in ("deliberate", "subtract")}
-            cue = trigger["data"]["text"]
             hits = {e["id"] for e in recalled}
             ranked = neighbors(cue, self.memory, hits)
             shown = {f"E{i}": e for i, (_, _, e) in enumerate(ranked[:5], 1)}
@@ -246,12 +249,29 @@ class Deliberation:
         if self.guarded and self.phase != "done" and not looking(name, args):
             return {"action": "block", "message": f"No execution. Complete deliberate ({self.phase}) first."}
 
+    def _repeats_plan(self, answer):
+        """Concurrent deliveries of the same effective plan share one decision."""
+        choices = []
+        for candidate in self.plan["candidates"]:
+            choice = {k: v for k, v in candidate.items() if k not in ("same_as", "judgment")}
+            if not choice["excluded"]:
+                choice["reason"] = ""  # A lifted exclusion no longer needs a reason.
+            choices.append(choice)
+        effective = dict(self.plan, candidates=choices)
+        # Only serialize a possible retry. JSON distinguishes booleans from integers.
+        return answer == effective and json.dumps(answer, sort_keys=True) == json.dumps(effective, sort_keys=True)
+
     def answer(self, args):
         with self.lock:
-            if self.phase == "done":
+            if self.phase == "done" and not isinstance(args, dict):
                 return self.done()
-            self.started = True
             a = clean(normalize(args, review=self.phase == "review"))
+            if self.phase == "done":
+                if "candidates" not in a or self._repeats_plan(a):
+                    return self.done()
+                self.phase, self.decision = "deliberate", None
+                self.partial = self.review = None
+            self.started = True
             if self.phase == "review":
                 try:
                     validate_review(a, self.review)

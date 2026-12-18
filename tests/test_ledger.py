@@ -91,7 +91,7 @@ class LedgerTests(Life):
     def test_fact_overlap_length_and_distinctive_words(self):
         event = self.log.append("user/message", dict(text="我用 Safari 看影片，我喜歡安靜。"))
         self.assertIsNone(self.log.facts(event, [
-            "我用 Apple Music 看影片", "SAFARI playlist Chrome", "我用AppleとMusic", "開發者是葉鴻", "我用" + "歌"*120,
+            "我用 Apple Music 看影片", "SAFARI playlist Chrome", "我用AppleとMusic", "開發者是範例團隊", "我用" + "歌"*120,
         ]))
         self.assertFalse(self.log.browse("memory/facts"))
         valid = ["喜歡安靜", "safari"]

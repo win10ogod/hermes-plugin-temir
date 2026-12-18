@@ -4,6 +4,63 @@ from temir.deliberate import CONTRACT, REVIEW, looking
 
 
 class DeliberationTests(Life):
+    def test_done_queries_are_idempotent_and_new_candidates_replace_decision(self):
+        t = self.begin()
+        first = self.choose()
+        for query in ({}, None, [], {"situation": "status"}):
+            self.assertEqual(self.p.tool("deliberate", query, "s"), first)
+        self.assertEqual(len(self.ctx.events), 1)
+
+        revised = dict(plan("inspect the page"), situation="page already open")
+        revised["candidates"] = json.dumps(revised["candidates"])
+        second = self.choose(revised)
+        self.assertEqual(second["phase"], "done")
+        self.assertEqual(second["chosen"]["action"], "inspect the page")
+        self.assertNotEqual(second["decision_id"], first["decision_id"])
+        self.assertEqual(t.decision_id, second["decision_id"])
+        self.assertEqual(self.p.tool("deliberate", {}, "s"), second)
+        decisions = self.log.browse("rd/decision", cause=t.prep.trigger["id"])
+        self.assertEqual([d["id"] for d in decisions], [second["decision_id"], first["decision_id"]])
+        self.assertEqual(decisions[0]["data"]["situation"], revised["situation"])
+        self.assertEqual(decisions[1]["data"]["chosen_action"], first["chosen"]["action"])
+        self.assertEqual([payload["decision_id"] for event, payload in self.ctx.events
+                          if event == "deliberation_completed"], [first["decision_id"], second["decision_id"]])
+
+    def test_replanning_with_the_same_actions_checks_the_whole_plan(self):
+        t = self.begin()
+        first = self.choose()
+        revised = dict(plan(), situation="new evidence")
+        second = self.choose(revised)
+        self.assertNotEqual(first["decision_id"], second["decision_id"])
+        self.assertEqual(self.choose(revised), second)
+        revised["candidates"][0]["excluded"] = 0
+        self.assertIn("retry", self.choose(revised))
+        self.assertIsNone(t.decision_id)
+        self.assertEqual(len(self.ctx.events), 2)
+
+    def test_replanning_requires_validation_and_fresh_review(self):
+        self.ctx.settings["guard"] = True
+        t = self.begin()
+        self.choose(plan(exclude=True))
+        judgment = dict(candidate=2, decision="keep", why="verified", refs=["X1"])
+        first = self.choose(dict(judgments=[judgment]))
+        invalid = self.choose({"candidates": []})
+        self.assertEqual(invalid["phase"], "deliberate")
+        self.assertIn("retry", invalid)
+        self.assertIsNone(t.decision_id)
+        self.assertIsNotNone(t.prep.guard("terminal", {}))
+        revised = plan("inspect the page", exclude=True)
+        self.assertEqual(self.choose(dict(revised, experiences=[{}]))["phase"], "experiences")
+        review = self.choose(dict(experiences=[]))
+        self.assertEqual(review["phase"], "review")
+        self.assertEqual(review["candidates"][0]["action"], "inspect the page")
+        self.assertIsNotNone(t.prep.guard("terminal", {}))
+        self.assertEqual(len(self.log.browse("rd/decision")), 1)
+        second = self.choose(dict(judgments=[judgment]))
+        self.assertNotEqual(second["decision_id"], first["decision_id"])
+        self.assertEqual(second["chosen"]["action"], "inspect the page")
+        self.assertIsNone(t.prep.guard("terminal", {}))
+
     def test_default_notice_follows_preparation_without_enforcement(self):
         prep = self.begin().prep
         self.assertFalse(prep.guarded)

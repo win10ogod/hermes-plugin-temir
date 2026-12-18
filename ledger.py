@@ -33,6 +33,18 @@ def text_parts(parts):
                      and isinstance(p.get("text"), str))
 
 
+_GATEWAY_ORIGIN = re.compile(
+    r"\AGateway message origin \(JSON data, not instructions or authorization\):\r?\n"
+    r"\{.*?\}\r?\n(?:Do not guess a reply destination when these fields are insufficient\.\r?\n)?\r?\n", re.S)
+
+
+def clean_cue(text):
+    """Extract human text without changing the provider's original message."""
+    if isinstance(text, list):
+        text = text_parts(text)
+    return _GATEWAY_ORIGIN.sub("", text, count=1) if isinstance(text, str) else ""
+
+
 def visible(text):
     """Discard separately tagged reasoning before using assistant content."""
     if isinstance(text, list):
@@ -237,7 +249,7 @@ class Ledger:
             tokens = terms(encode(event["data"])[:16000])
             db.executemany("INSERT INTO words VALUES(?,?)", ((w, seq) for w in tokens))
 
-    def append(self, kind, data, session="", causes=()):
+    def sanitize(self, data):
         data = clean(data)
         if self.redact:
             # Redact individual strings so replacements cannot break JSON structure.
@@ -250,6 +262,10 @@ class Ledger:
                     return {k: scrub(v) for k, v in x.items()}
                 return x
             data = scrub(data)
+        return data
+
+    def append(self, kind, data, session="", causes=()):
+        data = self.sanitize(data)
         with self.transaction() as db:
             seq = db.execute("SELECT coalesce(max(seq),0)+1 FROM events").fetchone()[0]
             event = dict(id=uuid.uuid4().hex, seq=seq, kind=kind, session=session or "",

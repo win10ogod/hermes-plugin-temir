@@ -8,7 +8,7 @@ import time
 
 from .deliberate import Deliberation, skill_menu
 from .judgments import active_matters
-from .ledger import encode, inline, terms, visible
+from .ledger import clean_cue, encode, inline, terms, visible
 from .senses_rhythm import energy
 from .super_agent import channel_hint
 
@@ -95,6 +95,32 @@ class Turn:
     def decision_id(self):
         return (self.prep.decision or {}).get("id")
 
+    def abandon(self):
+        if not self.decision_id and (self.prep.guarded or self.prep.started):
+            self.prep.log.append("rd/abandoned", dict(phase=self.prep.phase),
+                                 self.prep.session, [self.prep.trigger["id"]])
+
+    def redirect(self, content):
+        """Start a new preparation within the same human turn, retaining its tool history."""
+        if self.source != "user":
+            return
+        cue = clean_cue(content)
+        if not cue.strip() or cue.startswith(("[Temir continuation ", "[Temir internal ")):
+            return
+        with self.lock:
+            prior = self.prep
+            if prior.log.sanitize(cue) == clean_cue(self.cue):
+                return
+            self.abandon()
+            trigger = prior.log.append("user/message", dict(text=cue, source="user", turn_id=self.turn_id,
+                                       keyed=bool(self.key), redirect=True), prior.session, [prior.trigger["id"]])
+            self.prep = Deliberation(prior.log, trigger, prior.emit, "speech", guard=prior.guarded)
+            self.recall = self.prep.inputs["recalled"]
+            self.repaired = self.reminded = self.retried = False
+            # The next placement must use the new words, even on a copied request.
+            self.position = None
+            self.core = ""
+
     def context(self, req):
         log = self.prep.log
         if "tools" in req:
@@ -137,7 +163,6 @@ class Turn:
         if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
             return None
         with self.lock:
-            core, text = self.context(request)
             # Locate only our exact previous blocks, never arbitrary user-supplied headings.
             base = list(messages)
             owned = {}
@@ -146,19 +171,18 @@ class Turn:
                     if base[idx] is old or base[idx] == old:
                         owned[tag] = base.pop(idx)
                         break
-            if not base:
+            latest_user = next((i for i in range(len(base)-1, -1, -1)
+                                if base[i].get("role") == "user" and not tool_result_message(base[i])), -1)
+            if latest_user < 0:
                 return None
-            if self.position is None:
-                self.anchor = next((i for i in range(len(base)-1, -1, -1)
-                                    if base[i].get("role") == "user" and not tool_result_message(base[i])), len(base)-1)
+            if self.position is not None and latest_user > self.anchor:
+                self.redirect(base[latest_user].get("content"))
+            # First placement, redirect or compaction. Never split a call and its results.
+            if (self.position is None or self.anchor > latest_user or
+                    base[self.anchor].get("role") != "user" or tool_result_message(base[self.anchor])):
+                self.anchor = latest_user
                 self.position = self.anchor+1
-            if self.anchor >= len(base) or base[self.anchor].get("role") != "user":
-                # Compaction can remove the anchor. Never split an assistant and its tool results.
-                self.anchor = next((i for i in range(len(base)-1, -1, -1)
-                                    if base[i].get("role") == "user" and not tool_result_message(base[i])), -1)
-                if self.anchor < 0:
-                    return None
-                self.position = self.anchor+1
+            core, text = self.context(request)
             if self.core and (core != self.core or not tool_result_message(base[-1])):
                 self.position = len(base)
             self.core = core

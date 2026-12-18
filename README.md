@@ -47,6 +47,8 @@ The first initialization records version 1 of both texts and the five seed proce
 5. Silence produces a provisional comparison only after a completed reply and at least ten quiet minutes, when the idle callback next runs. Speech or linked work completion supplies formal evidence. Unknown rewards are excluded from experience. Failed model judgments are recorded. Model-authored judgments are subjective.
 6. `self_revise`, `narrate`, `opinion`, `appraise`, `goal`, `release` and `integrate` support revision and reflection. Changes require real evidence, stability and adaptability. `procedure_propose` compares a candidate with two controls on up to three real inputs. Adoption needs a cited difference judged beyond control variation. One revision may be probed again. See [the bundled skill](skills/temir-individual/SKILL.md).
 
+When a human redirects an active turn, Temir links the correction to the previous request, refreshes recall and starts a new preparation. Earlier tool receipts keep their original links. After a decision, `deliberate({})` returns it again. Submit a revised plan with `candidates` to deliberate again. Duplicate submissions of the same effective plan share one decision.
+
 ## Operation and boundaries
 
 - Use **one trusted individual per Hermes profile**. Memory is shared across its sessions and channels. Keep unrelated users in separate profiles. The default store is `plugin_data_dir("temir")/life/`. `TEMIR_HOME` explicitly overrides the profile root for isolated lives. Never share that override across tenants. The authoritative `log.jsonl` is append-only. Its byte-offset, word and cause index is rebuildable. Back up the log and protect the directory. Reset preserves history. The plugin never opens Hermes's conversation database.
@@ -100,6 +102,8 @@ Temir 是 Hermes Agent 1.0.4+ 的獨立開源外掛，採 MIT 授權。支援 Py
 ### 理論與操作
 
 依據特密爾原創 PC 理論 `research/pc-theory/theory.md`，**PC = ST + E − RD = A**。扣除會隨經驗改變。個體可以先看檔案、桌面或用 `recall`、`browse` 回憶。動手前須完成 `deliberate`，逐筆判斷經驗，對扣除項目引用 X 編號並說明維持或解除的理由。全部扣除時會重問。決定動手後需實際執行並查證。沉默只算暫時觀察，不能推定滿意或完成。
+
+使用者在同一回合中更正要求時，Temir 會把更正連到前一則要求，重新回憶並開始新的行動準備。先前的工具回執保留原有的因果連結。決策完成後，呼叫 `deliberate({})` 可查詢目前的決策。提交含有 `candidates` 的修訂計畫即可重新審議。重複提交相同的審議結果會沿用原決策。
 
 特密爾 `ADR-0008-own-procedures.md` 第 1 到 4 節規範思考、扣除、比對、整合與念頭的修訂。變更要有穩定性及適應性的證據。採用新做法前，須用真實歷史輸入重跑現行做法兩次、候選做法一次，並指出超出原有變動的差異。這是實作機制，尚無本外掛的人格成長實驗結論。
 
