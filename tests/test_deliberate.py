@@ -1,9 +1,87 @@
 import json
-from support import Life, plan, outcome
+from support import Life, change, plan, outcome
 from temir.deliberate import CONTRACT, REVIEW, looking
 
 
 class DeliberationTests(Life):
+    def appraise_and_open_matter(self, evidence):
+        # Integration opens a matter for a contradiction found after appraisal.
+        self.p.tool("appraise", dict(text="uncertain", reason="conflicting reports",
+                                    evidence=[evidence], reconsider=True), "s")
+        self.ctx.answers.append(dict(reflection="check the reports", contradictions=["results differ"],
+                                     changes=[], procedures=[]))
+        self.p.tool("integrate", {}, "s")
+        matter, = self.p.tool("browse", {"kind": "matter"}, "s")
+        return matter
+
+    def test_mid_turn_matter_on_first_deliberation(self):
+        t = self.begin()
+        notice = t.prep.notice()
+        matter = self.appraise_and_open_matter(t.prep.trigger["id"])
+        self.assertIn(matter, t.context({})[0])
+        self.assertEqual(t.prep.notice(), notice)
+
+        self.assertEqual(self.choose(dict(plan(), activated=[matter]))["phase"], "done")
+        self.assertEqual(t.prep.decision["data"]["activated"], [matter])
+        self.assertEqual(self.log.data("memory/aux")["input"]["active"],
+                         self.p.tool("browse", {"kind": "matter"}, "s"))
+
+    def test_mid_turn_matter_on_replanning_keeps_shown_experiences(self):
+        previous = self.begin()
+        self.choose()
+        self.ctx.answers.append(outcome())
+        t = self.begin(tid="b")
+        a = dict(plan(), experiences=[dict(id="E1", sameSituation=True, sameAction=[1])])
+        first = self.choose(a)
+        self.assertEqual(first["phase"], "done")
+        through = t.prep.through
+
+        # A new outcome is eligible for future turns, but was never shown in this one.
+        work = self.p.tool("create_goal", dict(text="compare reports"), "s")["data"]["goal_id"]
+        self.ctx.answers.append(outcome())
+        self.p.tool("update_goal", dict(goal_id=work, status="completed", progress="compared"), "s")
+        self.assertEqual(self.log.data("rd/outcome")["decision_id"], first["decision_id"])
+        matter = self.appraise_and_open_matter(first["decision_id"])
+        second = self.choose(dict(a, activated=[matter]))
+        self.assertEqual(second["phase"], "done")
+        self.assertNotEqual(second["decision_id"], first["decision_id"])
+        data = t.prep.decision["data"]
+        self.assertEqual(data["activated"], [matter])
+        self.assertEqual(data["through"], through)
+        self.assertEqual(data["shown"], [previous.decision_id])
+        self.assertEqual(data["candidates"][0]["same_as"], [previous.decision_id])
+        self.assertEqual(t.prep.decision["causes"], [t.prep.trigger["id"], previous.decision_id])
+
+    def test_mid_turn_goals_follow_current_status(self):
+        t = self.begin()
+        evidence = t.prep.trigger["id"]
+        goal = self.p.tool("goal", change(evidence, status="active"), "s")["data"]
+        gid = goal["goal_id"]
+        self.assertEqual(self.choose(dict(plan(), activated=[gid]))["phase"], "done")
+
+        work = self.p.tool("create_goal", dict(text="compare reports"), "s")["data"]["goal_id"]
+        paused = self.p.tool("update_goal", dict(goal_id=work, status="paused", progress="waiting"), "s")
+        self.p.tool("goal", change(evidence, goal_id=gid, status="achieved"), "s")
+        self.assertEqual(self.choose(dict(plan(), activated=[gid, work]))["retry"], "Unknown activated ID")
+        self.assertEqual(self.choose(dict(plan(), activated=[work]))["phase"], "done")
+        self.assertEqual(self.log.data("memory/aux")["input"]["active"], {work: paused["data"]})
+
+    def test_mid_turn_release_rejects_previously_open_matter(self):
+        self.p.birth()
+        matter = self.log.append("matter/open", dict(text="check result", forOther=False))["id"]
+        t = self.begin()
+        self.assertIn(matter, t.prep.inputs["active"])
+        self.p.tool("release", dict(ids=[matter], reason="verified"), "s")
+        self.assertEqual(self.choose(dict(plan(), activated=[matter]))["retry"], "Unknown activated ID")
+        self.assertNotIn(matter, t.prep.inputs["active"])
+        self.assertIsNone(t.decision_id)
+
+    def test_nonexistent_activated_id_is_rejected(self):
+        self.begin()
+        self.assertEqual(self.choose(dict(plan(), activated=["missing"]))["retry"], "Unknown activated ID")
+        self.assertFalse(self.log.browse("rd/decision"))
+        self.assertFalse(self.log.browse("memory/aux"))
+
     def test_done_queries_are_idempotent_and_new_candidates_replace_decision(self):
         t = self.begin()
         first = self.choose()

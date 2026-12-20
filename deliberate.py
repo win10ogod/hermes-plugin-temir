@@ -199,6 +199,16 @@ def validate_review(a, inputs):
     require(seen == inputs["required"].keys(), "One judgment per listed candidate is required")
 
 
+def _active_map(log):
+    with log.transaction():
+        active = active_matters(log)
+        for kind in ("goal/change", "goal/work"):
+            for gid, e in log.current(kind, "goal_id").items():
+                if e["data"]["status"] in ("active", "paused"):
+                    active[gid] = e["data"]
+        return active
+
+
 class Deliberation:
     def __init__(self, log, trigger, emit, stimulus="speech", recalled=None, *, guard=False):
         self.log, self.trigger, self.emit = log, trigger, emit
@@ -221,12 +231,7 @@ class Deliberation:
             hits = {e["id"] for e in recalled}
             ranked = neighbors(cue, self.memory, hits)
             shown = {f"E{i}": e for i, (_, _, e) in enumerate(ranked[:5], 1)}
-            active = active_matters(log)
-            for kind in ("goal/change", "goal/work"):
-                for gid, e in log.current(kind, "goal_id").items():
-                    if e["data"]["status"] in ("active", "paused"):
-                        active[gid] = e["data"]
-            self.inputs = dict(cue=cue, stimulus=stimulus, shown=shown, active=active,
+            self.inputs = dict(cue=cue, stimulus=stimulus, shown=shown, active=_active_map(log),
                                recalled=[inline(e) for e in recalled], skills=skill_menu(log),
                                self_model=log.data("self/model"), narrative=log.data("self/narrative"))
 
@@ -285,6 +290,8 @@ class Deliberation:
                 return self.finish()
             if self.phase == "experiences" and "candidates" not in a:
                 a = dict(self.partial, experiences=a.get("experiences"))
+            # Matters and goals can change mid-turn. Keep the shown E labels and replay cutoff fixed.
+            self.inputs["active"] = _active_map(self.log)
             try:
                 validate_base(a, self.inputs)
             except ValueError as exc:
